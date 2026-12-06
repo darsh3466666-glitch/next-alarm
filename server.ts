@@ -222,13 +222,18 @@ async function executeAlarm(alarm: Alarm) {
     const latest = docSnap.data();
     if (!latest.active || latest.tombstone) {
       console.log(`Firestore check: alarm ${alarm.id} already sent by Google Apps Script (active=false). Moving to history & skipping.`);
+      // Auto-archive: a finished one-time alarm goes straight to the Archive
+      // tab with no manual press. Never archive a failed send (error set).
+      const failedSend = !!(latest as any).error;
       if (localAlarm) {
         localAlarm.active = false;
         if (latest.lastExecuted) localAlarm.lastExecuted = latest.lastExecuted;
+        if (!failedSend) localAlarm.archived = true;
         saveLocalData();
       }
       // Clean up from active `alarms` collection into `alarms_history`
       const finishedDoc = localAlarm ? { ...localAlarm, active: false } : { ...alarm, ...latest, active: false };
+      if (!failedSend) (finishedDoc as any).archived = true;
       delete (finishedDoc as any).id;
       await setDoc(doc(db, "alarms_history", alarm.id), finishedDoc).catch(() => {});
       await deleteDoc(doc(db, "alarms", alarm.id)).catch(() => {});
@@ -368,6 +373,22 @@ async function executeAlarm(alarm: Alarm) {
     } catch (error) {
       console.error(`Failed to update alarm ${alarm.id} error status:`, error);
     }
+  } else if (!newRecurringTimeStr) {
+    // Auto-archive: a one-time alarm sent successfully moves straight to the
+    // Archive tab with no manual press. Recurring alarms reschedule and stay
+    // active; failed sends (above) keep their error visible and stay retryable.
+    try {
+      const item = localData.alarms.find(a => a.id === alarm.id);
+      if (item) {
+        item.archived = true;
+        saveLocalData();
+      }
+      if (!alarm.id.startsWith("local_")) {
+        await updateDoc(doc(db, "alarms_history", alarm.id), { archived: true });
+      }
+    } catch (error) {
+      console.error(`Failed to auto-archive alarm ${alarm.id} after send:`, error);
+    }
   }
 }
 
@@ -471,6 +492,15 @@ app.get("/api/alarms", async (req, res) => {
       try {
         const historyFromDb = await fetchHistoryFromFirestore();
         for (const historyAlarm of historyFromDb) {
+          // One-time healing: alarms sent before auto-archive existed still
+          // sit in the local cache un-archived and shadow the history record.
+          // Mark them archived so they leave the current view. Failed sends
+          // (error), recurring alarms, and restored alarms (active again)
+          // are never auto-archived.
+          const existing = mergedMap.get(historyAlarm.id);
+          if (existing && !existing.active && !(existing as any).error && existing.repeat !== 'daily' && existing.repeat !== 'weekly' && existing.repeat !== 'monthly') {
+            existing.archived = true;
+          }
           if (!mergedMap.has(historyAlarm.id)) {
             mergedMap.set(historyAlarm.id, historyAlarm);
           }
@@ -491,14 +521,22 @@ app.get("/api/alarms", async (req, res) => {
       lastAlarmsFetch = now;
       isQuotaExceeded = false;
 
-      // Migrate any newly finished alarms (e.g. finished by Google Apps Script) to alarms_history in background
+      // Migrate any newly finished alarms (e.g. finished by Google Apps Script) to alarms_history in background.
+      // Finished one-time alarms auto-archive so they land in the Archive tab
+      // with no manual press. A failed send keeps its error visible instead.
       for (const finished of newlyFinishedToMigrate) {
-        const copyData = { ...finished };
+        const isOneTime = finished.repeat !== 'daily' && finished.repeat !== 'weekly' && finished.repeat !== 'monthly';
+        const copyData = { ...finished, archived: (finished as any).error || !isOneTime ? !!finished.archived : true };
         delete (copyData as any).id;
         setDoc(doc(db, "alarms_history", finished.id), copyData)
           .then(() => deleteDoc(doc(db, "alarms", finished.id)))
           .catch(() => {});
+        const cached = localData.alarms.find(a => a.id === finished.id);
+        if (cached && isOneTime && !(cached as any).error) {
+          cached.archived = true;
+        }
       }
+      saveLocalData();
     } catch (error) {
       if (checkQuotaError(error)) {
         console.warn("[Firestore Quota Exceeded] Serving alarms from local persistent cache.");
