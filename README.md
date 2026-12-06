@@ -1,56 +1,103 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# NEXT ALARM — نظام إدارة تنبيهات فريق العمل عبر تليجرام
 
-# Run and deploy your AI Studio app
+تطبيق ويب (React + Vite) لإدارة تنبيهات تليجرام: تنبيهات مرتبطة بعميل ومبلغ
+وسبب (تحصيل / مكالمة / زيارة / أخرى)، مع تأجيل (snooze) وزر "تم"، وأرشيف
+تلقائي للتنبيهات المُرسَلة.
 
-This contains everything you need to run your app locally.
+## البنية الجديدة (GitHub Pages + Firestore + Cloudflare Worker)
 
-View your app in AI Studio: https://ai.studio/apps/2202ebb2-d800-4cfc-9928-50976c417b8a
+لا يوجد خادم يعمل 24/7. المكونات ثلاثة:
 
-## Run Locally
+1. **الموقع (GitHub Pages):** موقع ثابت يُبنى من `src/` ويُنشر تلقائياً من
+   فرع `main` عبر `.github/workflows/deploy-pages.yml`.
+   الرابط بعد التفعيل: `https://darsh3466666-glitch.github.io/next-alarm/`
+2. **البيانات (Firestore):** المتصفح يقرأ ويكتب مباشرة في Firestore
+   (المشروع `gen-lang-client-0018644299`، قاعدة البيانات
+   `ai-studio-2202ebb2-d800-4cfc-9928-50976c417b8a`) عبر `src/firestore.ts`.
+   المجموعات: `alarms` (النشطة)، `alarms_history` (المنتهية/المؤرشفة)،
+   `contacts`، `groups`. التنبيه المُرسَل بنجاح يُؤرشف تلقائياً
+   (`archived=true` ويُنقل إلى `alarms_history`)، والفاشل يبقى قابلاً
+   لإعادة المحاولة.
+3. **الإرسال (Cloudflare Worker):** `cloudflare-worker.js` يعمل على Cron
+   كل دقيقة (`wrangler.toml`: `* * * * *`)، يجلب التنبيهات المستحقة من
+   Firestore عبر REST، يرسلها عبر تليجرام، ينقل المنتهية منها إلى
+   `alarms_history`، ويعيد جدولة المتكررة. فيه حماية ضد التكرار
+   (قفل ذري عبر `updateTime` + نافذة 10 دقائق على `lastExecuted`).
 
-**Prerequisites:**  Node.js
+> ⚠️ **تنبيه مهم — GitHub Pages لا يعمل مع مستودع خاص على خطة GitHub Free.**
+> لكي يعمل النشر، يجب إما جعل هذا المستودع **عاماً (Public)** — مثل
+> تقرير المبيعات وآخر فاتورة — أو الترقية إلى GitHub Pro.
+> وحتى مع مستودع خاص على خطة مدفوعة، يبقى رابط Pages نفسه عاماً لأي شخص
+> لديه الرابط. التطبيق نفسه مفتوح بلا تسجيل دخول (قرار صاحب المشروع)،
+> وقواعد Firestore مفتوحة للقراءة والكتابة.
 
+## التشغيل محلياً
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+```bash
+npm install
+npm run dev
+```
 
-## NEXT ALARM — notes
+ثم افتح `http://localhost:3000/next-alarm/` (الخادم المحلي `server.ts`
+يستخدم Vite middleware ويخدم التطبيق تحت مسار `/next-alarm/`).
 
-نظام إدارة تنبيهات فريق العمل عبر تليجرام (React + Vite + Express + Firebase).
+`server.ts` موجود **للتطوير المحلي فقط** — نسخة الإنتاج على Pages لا
+تعتمد عليه إطلاقاً، ولا يوجد أي استدعاء `/api/*` في الواجهة.
 
-### التشغيل 24/7 (Keep-Alive)
+## نشر الـ Worker (مرة واحدة)
 
-الـ workflow في `.github/workflows/alarm-trigger.yml` يعمل ping كل دقيقة إلى
-`/api/cron` لإبقاء السيرفر متيقظًا. لكي يعمل، اضبط **Repository secret** في
-GitHub (Settings → Secrets and variables → Actions → New repository secret):
+```bash
+npm i -g wrangler
+wrangler login
+wrangler secret put TELEGRAM_BOT_TOKEN   # توكن البوت من BotFather
+wrangler secret put FIREBASE_API_KEY     # مفتاح Firebase من firebase-applet-config.json
+wrangler deploy
+```
 
-- الاسم: `APP_URL`
-- القيمة: رابط التطبيق المنشور على Cloud Run (مثال: `https://<service>-<hash>.europe-west2.run.app`)
-  — بدون `/` في النهاية، وبدون أي قيمة سرية أخرى.
+أو من لوحة Cloudflare: أنشئ Worker والصق محتوى `cloudflare-worker.js`،
+ثم أضف المتغيرين من Settings ← Variables (فعّل Encrypt)، ثم أضف
+Cron Trigger `* * * * *` من Settings / Triggers.
 
-لا تكتب أي توكن أو سر داخل الكود أو داخل الـ workflow.
+**التوكن لا يُكتب في الكود أبداً** — يعيش في أسرار الـ Worker فقط.
+لا يوجد توكن ولا Chat ID في المستودع ولا في ناتج البناء (مفتاح Firebase
+العام في `firebase-applet-config.json` موجود كما كان في `main`).
 
-### متغيرات البيئة
+## ما يجب على صاحب المشروع فعله بعد الدمج
 
-- `TELEGRAM_BOT_TOKEN`: توكن بوت تليجرام. يُضبط في AI Studio من لوحة Secrets،
-  أو في ملف `.env` محلي (مستثنى من Git) للتشغيل على جهازك. الكود يقرؤه من
-  متغير البيئة فقط ولا يحتوي أي توكن مكتوب.
-- `GEMINI_API_KEY`: مفتاح Gemini (انظر `.env.example`).
+1. جعل المستودع عاماً (أو الترقية إلى Pro) — وإلا لن يعمل Pages.
+2. تفعيل Pages: Settings ← Pages ← Source: **GitHub Actions**.
+3. نشر الـ Worker وضبط `TELEGRAM_BOT_TOKEN` و `FIREBASE_API_KEY`
+   (الأمر أعلاه).
+4. فتح التطبيق المنشور، ومن نافذة "تشغيل 24/7" لصق رابط الـ Worker
+   (مثل `https://next-alarm.<...>.workers.dev`) — هذا يفعّل زر
+   "اختبار" بجانب جهات الاتصال. الرابط يُحفظ في المتصفح فقط.
+5. الاختبار: أضف جهة اتصال واضغط "اختبار"، ثم أنشئ تنبيهاً بعد دقيقة
+   وتأكد من وصوله.
 
-### الأرشيف
+## قيود معروفة
 
-التنبيهات المنتهية تُحفظ في مجموعة `alarms_history` في Firestore، و`GET /api/alarms`
-يقرأ آخر 200 سجل منها ويدمجها مع التنبيهات النشطة، فالتاريخ يبقى ظاهرًا حتى بعد
-إعادة النشر (ملف `local-data.json` على السيرفر مؤقت ويُمسح مع كل نشر).
+- **زر "إعادة المحاولة"** يعيد جدولة التنبيه فيرسله الـ Worker خلال دقيقة،
+  لكن فقط إذا كان موعده الأصلي خلال آخر 24 ساعة — الـ Worker يتجاهل
+  التنبيهات الأقدم من 24 ساعة (حماية ضد إرسال تنبيهات قديمة دفعة واحدة).
+- **المرفقات:** الـ Worker يرسل المرفقات عبر `sendDocument` مع رجوع
+  تلقائي إلى `sendMessage` نصاً إذا فشل. ملاحظة: لا يوجد مرفق واحد في
+  البيانات الفعلية (0 من 138 تنبيهاً)، فهذه الميزة غير مختبَرة على بيانات
+  حقيقية.
+- **لا يوجد اختبار حي من هنا:** لم يتم اختبار Firestore أو الـ Worker أو
+  Pages فعلياً من بيئة التطوير هذه — الاختبار الحقيقي يكون بعد النشر
+  (الخطوة 5 أعلاه).
+- **لا إشعار عند فشل الإرسال:** التنبيه الفاشل يبقى ظاهراً في القائمة
+  بحالة خطأ وقابل لإعادة المحاولة، لكن لا يوجد تنبيه منفصل بالفشل.
+- **حد Firestore المجاني:** عند استنفاد الحصة اليومية يظهر شريط تحذير،
+  وتُحفظ التنبيهات الجديدة محلياً فقط حتى تُعاد كتابتها بعد تجدد الحصة.
 
-### تذكير مرتبط بعميل
+## ملفات مهمة
 
-نموذج التنبيه الجديد فيه حقول اختيارية: العميل (مع اقتراحات من جهات الاتصال
-وأسماء العملاء في الأرشيف)، والمبلغ (جنيه)، والسبب (تحصيل / مكالمة / موعد /
-أخرى). تظهر على بطاقة التنبيه في الخط الزمني والقائمة. زر **غفوة** يؤجل
-التنبيه النشط 15 دقيقة أو ساعة أو لبكره، وزر **تم** يرشف التنبيه فورًا.
+- `src/App.tsx` — الواجهة كاملة.
+- `src/firestore.ts` — طبقة البيانات (Firestore مباشرة من المتصفح).
+- `cloudflare-worker.js` — مرسل التنبيهات (Cron كل دقيقة).
+- `wrangler.toml` — إعدادات الـ Worker (الاسم + الـ Cron).
+- `src/automationScripts.ts` — نسخ مضمّنة من السكربتات (Apps Script +
+  Worker) لعرضها وتحميلها من داخل التطبيق.
+- `server.ts` — خادم التطوير المحلي فقط (لا يُنشر).
+- `.github/workflows/deploy-pages.yml` — نشر Pages من `main`.

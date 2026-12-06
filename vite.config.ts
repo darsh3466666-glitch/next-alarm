@@ -5,6 +5,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // GitHub Pages project site: served from /next-alarm/
+    base: '/next-alarm/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
