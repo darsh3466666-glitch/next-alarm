@@ -1,11 +1,42 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Alarm, Contact, Attachment, Group } from './types';
+import { Alarm, AlarmReason, Contact, Attachment, Group } from './types';
 import { Bell, Plus, Trash2, Clock, Users, MessageCircle, AlertCircle, CheckCircle2, Phone, Save, ExternalLink, Edit, X, Search, Filter, Moon, Sun , BellRing, ServerCrash, AlertTriangle, Calendar, RefreshCw, Download, Printer, FileText, FileDown, Loader2, Paperclip, SendHorizontal, FileCheck, HardDrive, Layers, UserCheck, FolderPlus, Sparkles, List, GitCommit, CalendarDays, Activity, Zap, Archive, ArchiveRestore, RotateCcw, FolderArchive, Inbox, Copy, Check, Code, ShieldCheck } from 'lucide-react';
 import { format, isToday, isTomorrow, addDays, isBefore } from 'date-fns';
 import { ar } from 'date-fns/locale';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import { GOOGLE_APPS_SCRIPT_CODE, CLOUDFLARE_WORKER_CODE } from './automationScripts';
+
+// Labels for the customer-linked reminder reason
+const REASON_LABELS: Record<AlarmReason, string> = {
+  collection: 'تحصيل',
+  call: 'مكالمة',
+  appointment: 'موعد',
+  other: 'أخرى',
+};
+
+// Customer names seen in archived alarm messages (names only — no Chat IDs).
+// Used as autocomplete suggestions together with the saved contacts.
+// The field itself stays free text: any name can be typed.
+const ARCHIVED_CUSTOMER_NAMES: string[] = [
+  'عدلي عبد الهادي', 'مفرح', 'حمادة ابو خضرا', 'حماده عبد الخالق',
+  'محمد حمدين الغنام', 'عويس سيف', 'عيد ادريس', 'محمد احمد الوسطى',
+  'محمد خالد', 'عيد احمد عبد الفتاح', 'أيمن منصور', 'هاني مبروك',
+  'محمد الدعيكي', 'عمرو حسن عابد', 'علي حجازي', 'حجاج قصر شانة',
+  'ابراهيم ابو سريع', 'جمال علام', 'جاب الله', 'روبي سيد عبد الواحد',
+  'محمد سيد مصطفى الصعيدي', 'احمد نصر', 'عارف صلاح', 'محمود مسعود',
+  'فرج محمد مسلم (السحابه)', 'بادية فارم', 'خليفة عامر', 'ربيع قرني',
+  'ابراهيم عيد (الخواجات)', 'سيد محمود سيد (السحابه)', 'حسام عبد القادر',
+  'سيد رشيد', 'الحاج شريف الديب', 'جمال مختار', 'الخيرات',
+  'ممدوح عبدالقادر', 'احمد سيد طاميه', 'مصطفى مناشوي', 'معوض صابر',
+  'أحمد سلامة', 'محمد فتحي مرعب', 'محمود سامي', 'محمد خالد قرني',
+  'حماصة محمد', 'محمود محمد دريس', 'علاء عدلي', 'حازم برغوت',
+  'الحاج أيمن محمود يوسف', 'حامد ابراهيم', 'نور حميده', 'محمد ابو فهد',
+  'محمد عدلي الوسطى', 'احمد سلامه (حلوان)', 'رمضان جابر', 'عمرو نصر',
+  'اسامه علي عبدالكريم', 'حسام عدلي عبود', 'محمد حماد قرني',
+  'محيسن ابو حمره', 'د.محمد العسكري', 'شعبان فتحي', 'يوسف شعبان',
+  'حسين عبدالفتاح',
+];
 
 export default function App() {
   const [alarms, setAlarms] = useState<Alarm[]>(() => {
@@ -172,6 +203,28 @@ export default function App() {
   });
   const [manualChatIds, setManualChatIds] = useState('');
 
+  // Customer-linked reminder (optional): which customer, expected amount, reason
+  const [customerName, setCustomerName] = useState('');
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState<AlarmReason>('collection');
+  // Snooze menu: id of the alarm whose snooze menu is open (null = none)
+  const [snoozeMenuFor, setSnoozeMenuFor] = useState<string | null>(null);
+  const [snoozingAlarmId, setSnoozingAlarmId] = useState<string | null>(null);
+
+  // Autocomplete suggestions for the customer field: saved contacts first,
+  // then names seen in archived alarm messages (deduped, max 8).
+  const customerSuggestions = React.useMemo(() => {
+    const query = customerName.trim();
+    const all = [...contacts.map(c => c.name), ...ARCHIVED_CUSTOMER_NAMES];
+    const seen = new Set<string>();
+    return all.filter(name => {
+      if (!name || seen.has(name)) return false;
+      seen.add(name);
+      if (name === query) return false;
+      return query === '' || name.includes(query);
+    }).slice(0, 8);
+  }, [customerName, contacts]);
+
   // Auto-select the contact if there is only one contact in the system and none selected yet
   useEffect(() => {
     if (contacts.length === 1 && selectedContacts.length === 0) {
@@ -320,7 +373,11 @@ export default function App() {
               chatIds: allChatIds,
               repeat: editRepeat,
               attachment: editAttachment,
-              active: true // Reactivate it on update
+              active: true, // Reactivate it on update
+              // Keep the customer-linked reminder fields (edit form doesn't change them)
+              customerName: editingAlarm.customerName,
+              amount: editingAlarm.amount,
+              reason: editingAlarm.reason
             })
           });
 
@@ -637,7 +694,10 @@ export default function App() {
               message: message.trim(),
               chatIds: allChatIds,
               repeat,
-              attachment
+              attachment,
+              customerName: customerName.trim() || undefined,
+              amount: amount.trim() !== '' ? Number(amount) : undefined,
+              reason
             })
           });
 
@@ -659,6 +719,9 @@ export default function App() {
             setTime('');
             setRepeat('none');
             setManualChatIds('');
+            setCustomerName('');
+            setAmount('');
+            setReason('collection');
             setSelectedContacts(contacts.length === 1 ? [contacts[0].id] : []);
             setAttachment(null);
             if (fileInputRef.current) fileInputRef.current.value = '';
@@ -810,6 +873,37 @@ export default function App() {
       showToast("حدث خطأ أثناء الاتصال بالخادم", "error");
     } finally {
       setRetryingAlarmId(null);
+    }
+  };
+
+  const handleSnoozeAlarm = async (id: string, option: '15m' | '1h' | 'tomorrow') => {
+    if (snoozingAlarmId) return;
+    setSnoozingAlarmId(id);
+    setSnoozeMenuFor(null);
+    try {
+      const res = await fetch(`/api/alarms/${id}/snooze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ option }),
+      });
+      if (res.ok) {
+        const updatedAlarm: Alarm = await res.json();
+        fetchRequestIdRef.current++;
+        setAlarms(prev => {
+          const next = prev.map(a => a.id === updatedAlarm.id ? updatedAlarm : a);
+          try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
+          return next;
+        });
+        const label = option === '15m' ? '15 دقيقة' : option === '1h' ? 'ساعة' : 'بكره';
+        showToast(`تم تأجيل التنبيه ${label}`, "success");
+      } else {
+        showToast("فشل تأجيل التنبيه", "error");
+      }
+    } catch (error) {
+      console.error('Error snoozing alarm:', error);
+      showToast("حدث خطأ أثناء الاتصال بالخادم", "error");
+    } finally {
+      setSnoozingAlarmId(null);
     }
   };
 
@@ -1014,7 +1108,8 @@ export default function App() {
       if (alarm.archived) return false;
     }
 
-    const matchesSearch = (alarm.message || '').toLowerCase().includes((searchQuery || '').toLowerCase());
+    const searchText = ((alarm.message || '') + ' ' + (alarm.customerName || '')).toLowerCase();
+    const matchesSearch = searchText.includes((searchQuery || '').toLowerCase());
     
     let matchesFilter = true;
     const alarmDate = new Date(alarm.time);
@@ -1139,6 +1234,28 @@ export default function App() {
             {alarm.message}
           </p>
 
+          {/* Customer-linked reminder */}
+          {(alarm.customerName || alarm.amount !== undefined || alarm.reason) && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs">
+              {alarm.customerName && (
+                <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 border border-indigo-100 px-2 py-0.5 rounded-full font-bold dark:bg-indigo-950/40 dark:border-indigo-800 dark:text-indigo-300">
+                  <UserCheck size={12} />
+                  {alarm.customerName}
+                </span>
+              )}
+              {alarm.amount !== undefined && (
+                <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 border border-emerald-100 px-2 py-0.5 rounded-full font-bold dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300">
+                  {alarm.amount.toLocaleString('en-US')} جنيه
+                </span>
+              )}
+              {alarm.reason && (
+                <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 border border-slate-200 px-2 py-0.5 rounded-full font-bold dark:bg-slate-700 dark:border-slate-600 dark:text-slate-300">
+                  {REASON_LABELS[alarm.reason]}
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Overlap Alert Badge */}
           {overlapping.length > 0 && (
             <div className="mb-3 p-2 bg-amber-100/90 border border-amber-300 text-amber-900 rounded-xl text-xs flex items-center gap-2 font-bold dark:bg-amber-900/40 dark:border-amber-800 dark:text-amber-200">
@@ -1191,6 +1308,40 @@ export default function App() {
                 >
                   <Edit size={14} />
                 </button>
+              )}
+              {alarm.active && !alarm.archived && !isPast && (
+                <>
+                  <div className="relative">
+                    <button
+                      onClick={() => setSnoozeMenuFor(snoozeMenuFor === alarm.id ? null : alarm.id)}
+                      disabled={snoozingAlarmId === alarm.id}
+                      className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors dark:text-slate-400 dark:hover:bg-slate-700"
+                      title="غفوة (تأجيل التنبيه)"
+                    >
+                      {snoozingAlarmId === alarm.id ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Clock size={14} />
+                      )}
+                    </button>
+                    {snoozeMenuFor === alarm.id && (
+                      <div className="absolute left-0 bottom-full mb-1 z-20 bg-white border border-slate-200 rounded-xl shadow-lg py-1 min-w-[140px] dark:bg-slate-800 dark:border-slate-700">
+                        <button type="button" onClick={() => handleSnoozeAlarm(alarm.id, '15m')} className="w-full text-right px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700">+ 15 دقيقة</button>
+                        <button type="button" onClick={() => handleSnoozeAlarm(alarm.id, '1h')} className="w-full text-right px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700">+ ساعة</button>
+                        <button type="button" onClick={() => handleSnoozeAlarm(alarm.id, 'tomorrow')} className="w-full text-right px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700">بكره (نفس الوقت)</button>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => handleToggleArchive(alarm.id, true)}
+                    disabled={archivingAlarmId === alarm.id}
+                    className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors flex items-center gap-1 text-xs font-bold dark:text-slate-400 dark:hover:bg-slate-700"
+                    title="تم — أرشفة التنبيه"
+                  >
+                    <CheckCircle2 size={14} />
+                    <span>تم</span>
+                  </button>
+                </>
               )}
               <button
                 onClick={() => setAlarmToDelete(alarm.id)}
@@ -1249,6 +1400,26 @@ export default function App() {
             <p className="text-xs text-slate-500 truncate dark:text-slate-400">
               {format(alarmDate, 'EEEE، dd MMMM yyyy', { locale: ar })} • {alarm.chatIds?.length || 0} مستلم
             </p>
+            {(alarm.customerName || alarm.amount !== undefined || alarm.reason) && (
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                {alarm.customerName && (
+                  <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 border border-indigo-100 px-2 py-0.5 rounded-full font-bold dark:bg-indigo-950/40 dark:border-indigo-800 dark:text-indigo-300">
+                    <UserCheck size={12} />
+                    {alarm.customerName}
+                  </span>
+                )}
+                {alarm.amount !== undefined && (
+                  <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 border border-emerald-100 px-2 py-0.5 rounded-full font-bold dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300">
+                    {alarm.amount.toLocaleString('en-US')} جنيه
+                  </span>
+                )}
+                {alarm.reason && (
+                  <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 border border-slate-200 px-2 py-0.5 rounded-full font-bold dark:bg-slate-700 dark:border-slate-600 dark:text-slate-300">
+                    {REASON_LABELS[alarm.reason]}
+                  </span>
+                )}
+              </div>
+            )}
             {alarm.attachment && (
               <div className="mt-1 flex items-center gap-1.5 text-xs text-indigo-600 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-lg w-fit dark:bg-indigo-950/40 dark:border-indigo-800 dark:text-indigo-300">
                 <Paperclip size={12} className="shrink-0" />
@@ -1293,6 +1464,40 @@ export default function App() {
             >
               <Edit size={16} />
             </button>
+          )}
+          {alarm.active && !alarm.archived && !isPast && (
+            <>
+              <div className="relative">
+                <button
+                  onClick={() => setSnoozeMenuFor(snoozeMenuFor === alarm.id ? null : alarm.id)}
+                  disabled={snoozingAlarmId === alarm.id}
+                  className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors dark:text-slate-500 dark:hover:bg-slate-700"
+                  title="غفوة (تأجيل التنبيه)"
+                >
+                  {snoozingAlarmId === alarm.id ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <Clock size={16} />
+                  )}
+                </button>
+                {snoozeMenuFor === alarm.id && (
+                  <div className="absolute left-0 bottom-full mb-1 z-20 bg-white border border-slate-200 rounded-xl shadow-lg py-1 min-w-[140px] dark:bg-slate-800 dark:border-slate-700">
+                    <button type="button" onClick={() => handleSnoozeAlarm(alarm.id, '15m')} className="w-full text-right px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700">+ 15 دقيقة</button>
+                    <button type="button" onClick={() => handleSnoozeAlarm(alarm.id, '1h')} className="w-full text-right px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700">+ ساعة</button>
+                    <button type="button" onClick={() => handleSnoozeAlarm(alarm.id, 'tomorrow')} className="w-full text-right px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700">بكره (نفس الوقت)</button>
+                  </div>
+                )}
+              </div>
+              <button
+                onClick={() => handleToggleArchive(alarm.id, true)}
+                disabled={archivingAlarmId === alarm.id}
+                className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors flex items-center gap-1 text-xs font-bold dark:text-slate-500 dark:hover:bg-slate-700"
+                title="تم — أرشفة التنبيه"
+              >
+                <CheckCircle2 size={16} />
+                <span>تم</span>
+              </button>
+            </>
           )}
           <button
             onClick={() => setAlarmToDelete(alarm.id)}
@@ -1562,6 +1767,59 @@ return (
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
                     required
                   />
+                </div>
+
+                {/* Customer-linked reminder (optional) */}
+                <div>
+                  <label className="block text-sm font-medium text-slate-600 mb-1.5 flex items-center gap-1.5 dark:text-slate-300">
+                    <UserCheck size={16} className="text-slate-400 dark:text-slate-500" />
+                    العميل (اختياري)
+                  </label>
+                  <input
+                    type="text"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    placeholder="اسم العميل — اكتب للبحث في جهات الاتصال والعملاء السابقين"
+                    list="customer-suggestions"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
+                  />
+                  <datalist id="customer-suggestions">
+                    {customerSuggestions.map(name => (
+                      <option key={name} value={name} />
+                    ))}
+                  </datalist>
+                  <div className="grid grid-cols-2 gap-3 mt-3">
+                    <div>
+                      <label className="block text-sm font-medium text-slate-600 mb-1.5 dark:text-slate-300">
+                        المبلغ (جنيه — اختياري)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        inputMode="decimal"
+                        value={amount}
+                        onChange={(e) => setAmount(e.target.value)}
+                        placeholder="مثال: 50000"
+                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-600 mb-1.5 dark:text-slate-300">
+                        السبب
+                      </label>
+                      <select
+                        value={reason}
+                        onChange={e => setReason(e.target.value as AlarmReason)}
+                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
+                      >
+                        <option value="collection">تحصيل</option>
+                        <option value="call">مكالمة</option>
+                        <option value="appointment">موعد</option>
+                        <option value="other">أخرى</option>
+                      </select>
+                    </div>
+                  </div>
                 </div>
 
                 <div>

@@ -5,7 +5,7 @@ import { createServer as createViteServer } from "vite";
 import schedule from "node-schedule";
 import dotenv from "dotenv";
 import { initializeApp } from 'firebase/app';
-import { getFirestore, collection, getDocs, addDoc, updateDoc, setDoc, doc, deleteDoc, query, where } from 'firebase/firestore/lite';
+import { getFirestore, collection, getDocs, addDoc, updateDoc, setDoc, doc, deleteDoc, query, where, orderBy, limit } from 'firebase/firestore/lite';
 
 dotenv.config();
 
@@ -33,6 +33,10 @@ interface Alarm {
   error?: string | null;
   archived?: boolean;
   lastExecuted?: string;
+  // Customer-linked reminder (optional)
+  customerName?: string;
+  amount?: number;
+  reason?: 'collection' | 'call' | 'appointment' | 'other';
 }
 
 interface Contact {
@@ -130,6 +134,33 @@ function shouldSkipDueToQuota(now: number): boolean {
     return false;
   }
   return true;
+}
+
+// Firestore rejects `undefined` field values, so strip them before any write.
+function stripUndefined<T extends object>(obj: T): T {
+  for (const key of Object.keys(obj)) {
+    if ((obj as any)[key] === undefined) delete (obj as any)[key];
+  }
+  return obj;
+}
+
+const HISTORY_LIMIT = 200;
+
+// Read the last HISTORY_LIMIT finished alarms from Firestore so history
+// survives redeploys (the local-data.json file on Cloud Run is wiped on
+// every deploy). Returns them marked archived/inactive; throws on error
+// so callers can fall back to the local cache.
+async function fetchHistoryFromFirestore(): Promise<Alarm[]> {
+  const historyQuery = query(collection(db, "alarms_history"), orderBy("time", "desc"), limit(HISTORY_LIMIT));
+  const snapshot = await getDocs(historyQuery);
+  const history: Alarm[] = [];
+  snapshot.forEach((docSnapshot) => {
+    const data = docSnapshot.data();
+    if (!data.tombstone && typeof data.message === 'string' && data.time) {
+      history.push({ id: docSnapshot.id, ...data, active: false, archived: true } as Alarm);
+    }
+  });
+  return history;
 }
 
 // Alarm Execution Logic
@@ -433,6 +464,24 @@ app.get("/api/alarms", async (req, res) => {
           mergedMap.set(existing.id, existing);
         }
       }
+      // Archive rescue: also read finished alarms from Firestore so history
+      // survives redeploys (local-data.json is wiped on Cloud Run redeploys).
+      // Best-effort: a history failure must never lose the active alarms.
+      // History entries go in first so an active alarm with the same id wins.
+      try {
+        const historyFromDb = await fetchHistoryFromFirestore();
+        for (const historyAlarm of historyFromDb) {
+          if (!mergedMap.has(historyAlarm.id)) {
+            mergedMap.set(historyAlarm.id, historyAlarm);
+          }
+        }
+      } catch (historyError) {
+        if (checkQuotaError(historyError)) {
+          console.warn("[Firestore Quota Exceeded] Serving history from local cache.");
+        } else {
+          console.error("Error fetching alarms history from Firestore:", historyError);
+        }
+      }
       for (const [id, alarmObj] of activeFromDb.entries()) {
         mergedMap.set(id, alarmObj);
       }
@@ -464,20 +513,29 @@ app.get("/api/alarms", async (req, res) => {
 });
 
 app.post("/api/alarms", async (req, res) => {
-  const { time, message, chatIds, repeat, attachment } = req.body;
+  const { time, message, chatIds, repeat, attachment, customerName, amount, reason } = req.body;
   if (!time || !message || !chatIds || chatIds.length === 0) {
     return res.status(400).json({ error: "Missing required fields" });
   }
+  // Optional customer-linked reminder fields (validated, never required)
+  const parsedAmount = typeof amount === 'number' ? amount : (typeof amount === 'string' && amount.trim() !== '' ? Number(amount) : undefined);
+  if (parsedAmount !== undefined && (!Number.isFinite(parsedAmount) || parsedAmount < 0)) {
+    return res.status(400).json({ error: "المبلغ غير صالح" });
+  }
+  const parsedReason = ['collection', 'call', 'appointment', 'other'].includes(reason) ? reason : undefined;
 
   let alarmId = `local_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const alarmData: Omit<Alarm, "id"> = {
+  const alarmData: Omit<Alarm, "id"> = stripUndefined({
     time,
     message,
     chatIds,
     active: true,
     repeat: repeat || 'none',
     attachment: attachment || null,
-  };
+    customerName: typeof customerName === 'string' && customerName.trim() ? customerName.trim() : undefined,
+    amount: parsedAmount,
+    reason: parsedReason,
+  });
 
   let savedToFirestore = false;
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -551,13 +609,29 @@ app.put("/api/alarms/:id", async (req, res) => {
     return res.status(400).json({ error: "Missing required fields" });
   }
 
-  const updateData: any = {
+  const updateData: any = stripUndefined({
     time,
     message,
     chatIds,
     repeat: repeat || 'none',
     attachment: attachment || null,
-  };
+  });
+
+  // Optional customer-linked reminder fields (only when sent by the client;
+  // an empty/missing value leaves the stored value untouched)
+  if (typeof req.body.customerName === 'string' && req.body.customerName.trim()) {
+    updateData.customerName = req.body.customerName.trim();
+  }
+  if (req.body.amount !== undefined && req.body.amount !== null && req.body.amount !== '') {
+    const parsedAmount = Number(req.body.amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+      return res.status(400).json({ error: "المبلغ غير صالح" });
+    }
+    updateData.amount = parsedAmount;
+  }
+  if (typeof req.body.reason === 'string' && ['collection', 'call', 'appointment', 'other'].includes(req.body.reason)) {
+    updateData.reason = req.body.reason;
+  }
 
   if (typeof active === 'boolean') {
     updateData.active = active;
@@ -651,6 +725,67 @@ app.put("/api/alarms/:id/archive", async (req, res) => {
 
   res.set("X-Firestore-Quota-Exceeded", isQuotaExceeded ? "true" : "false");
   res.status(200).json({ id, archived, active: !archived });
+});
+
+// Snooze an active alarm: move its time forward and keep it active.
+// option: '15m' (+15 minutes), '1h' (+1 hour), 'tomorrow' (same clock time tomorrow).
+// Clears error/lastExecuted so the rescheduled send is not blocked by the
+// duplicate-send guards in executeAlarm.
+app.post("/api/alarms/:id/snooze", async (req, res) => {
+  const { id } = req.params;
+  const { option } = req.body;
+  if (option !== '15m' && option !== '1h' && option !== 'tomorrow') {
+    return res.status(400).json({ error: "Snooze option is required (15m, 1h, tomorrow)" });
+  }
+
+  const alarm = localData.alarms.find(a => a.id === id);
+  if (!alarm) {
+    return res.status(404).json({ error: "Alarm not found" });
+  }
+  if (!alarm.active || alarm.archived) {
+    return res.status(400).json({ error: "Only active alarms can be snoozed" });
+  }
+
+  const now = new Date();
+  let newTime: Date;
+  if (option === '15m') {
+    newTime = new Date(now.getTime() + 15 * 60 * 1000);
+  } else if (option === '1h') {
+    newTime = new Date(now.getTime() + 60 * 60 * 1000);
+  } else {
+    // Same clock time tomorrow (based on the alarm's current time)
+    newTime = new Date(alarm.time);
+    newTime.setDate(newTime.getDate() + 1);
+    while (newTime.getTime() <= now.getTime()) {
+      newTime.setDate(newTime.getDate() + 1);
+    }
+  }
+
+  alarm.time = newTime.toISOString();
+  alarm.error = null;
+  delete (alarm as any).lastExecuted;
+  saveLocalData();
+
+  const job = schedule.scheduledJobs[id];
+  if (job) {
+    job.cancel();
+  }
+  scheduleAlarm(alarm);
+
+  try {
+    await updateDoc(doc(db, "alarms", id), stripUndefined({
+      time: alarm.time,
+      error: null,
+      lastExecuted: null,
+    }));
+    isQuotaExceeded = false;
+  } catch (error) {
+    // Local-only alarms have no Firestore doc; the local cache + schedule above are enough.
+    checkQuotaError(error);
+  }
+
+  res.set("X-Firestore-Quota-Exceeded", isQuotaExceeded ? "true" : "false");
+  res.status(200).json(alarm);
 });
 
 app.post("/api/alarms/:id/retry", async (req, res) => {
@@ -911,6 +1046,18 @@ async function startServer() {
       if (existing && !(existing as any).tombstone && typeof existing.message === 'string' && existing.time && (!existing.active || existing.archived)) {
         combinedMap.set(existing.id, existing);
       }
+    }
+    // Archive rescue: read finished alarms from Firestore too, otherwise
+    // history is empty after a redeploy until the next GET /api/alarms.
+    try {
+      const historyFromDb = await fetchHistoryFromFirestore();
+      for (const historyAlarm of historyFromDb) {
+        if (!combinedMap.has(historyAlarm.id)) {
+          combinedMap.set(historyAlarm.id, historyAlarm);
+        }
+      }
+    } catch (historyError) {
+      console.warn("Failed to load alarms history from Firestore on startup:", historyError);
     }
     activeSnap.forEach(docSnapshot => {
       const data = docSnapshot.data();

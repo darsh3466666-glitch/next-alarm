@@ -5,6 +5,8 @@ export interface Attachment {
   fileData: string; // Base64 data URL
 }
 
+export type AlarmReason = 'collection' | 'call' | 'appointment' | 'other';
+
 export interface Alarm {
   id: string;
   time: string; // ISO string
@@ -15,6 +17,11 @@ export interface Alarm {
   attachment?: Attachment | null;
   error?: string | null;
   archived?: boolean;
+  // Customer-linked reminder (optional): which customer this reminder is about,
+  // the expected amount in EGP, and why (collection / call / appointment / other).
+  customerName?: string;
+  amount?: number;
+  reason?: AlarmReason;
 }
 
 export interface Contact {
