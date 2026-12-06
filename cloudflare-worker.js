@@ -179,6 +179,12 @@ async function sendToTelegram(secrets, chatId, text, attachment) {
   }
 }
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
 export default {
   // Runs automatically every minute via Cron Trigger.
   async scheduled(event, env, ctx) {
@@ -187,18 +193,24 @@ export default {
 
   // Manual trigger (browser or cron service) or test endpoint (?test=<chatId>).
   async fetch(request, env, ctx) {
+    // The app runs on GitHub Pages (a different origin), so the browser
+    // blocks reading any response without CORS headers — the test message
+    // still arrives, but the app reports "Failed to fetch".
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
     const url = new URL(request.url);
     const testChatId = url.searchParams.get("test");
     if (testChatId) {
       const result = await handleTest(testChatId, env);
       return new Response(JSON.stringify(result), {
         status: result.success ? 200 : 400,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...CORS_HEADERS },
       });
     }
     const result = await handleAlarms(env);
     return new Response(JSON.stringify(result), {
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...CORS_HEADERS },
     });
   },
 };
