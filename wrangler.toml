@@ -1,0 +1,12 @@
+# Cloudflare Worker deployment config for NEXT ALARM.
+# Deploy with: wrangler login && wrangler deploy
+# Secrets (never in this file):
+#   wrangler secret put TELEGRAM_BOT_TOKEN
+#   wrangler secret put FIREBASE_API_KEY
+name = "next-alarm"
+main = "cloudflare-worker.js"
+compatibility_date = "2026-12-06"
+
+# Send sweep every minute.
+[[triggers]]
+crons = ["* * * * *"]

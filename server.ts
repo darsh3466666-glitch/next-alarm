@@ -68,9 +68,9 @@ function loadLocalData(): LocalStorageData {
       const parsed = JSON.parse(raw);
       return {
         alarms: Array.isArray(parsed.alarms) ? parsed.alarms : [],
-        contacts: Array.isArray(parsed.contacts) && parsed.contacts.length > 0 
-          ? parsed.contacts 
-          : [{ id: "contact_noor_office", name: "مكتب النور", chatId: "8848820529" }],
+        contacts: Array.isArray(parsed.contacts) && parsed.contacts.length > 0
+          ? parsed.contacts
+          : [],
         groups: Array.isArray(parsed.groups) ? parsed.groups : [],
       };
     }
@@ -79,7 +79,7 @@ function loadLocalData(): LocalStorageData {
   }
   return {
     alarms: [],
-    contacts: [{ id: "contact_noor_office", name: "مكتب النور", chatId: "8848820529" }],
+    contacts: [],
     groups: []
   };
 }

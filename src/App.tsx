@@ -6,6 +6,26 @@ import { ar } from 'date-fns/locale';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import { GOOGLE_APPS_SCRIPT_CODE, CLOUDFLARE_WORKER_CODE } from './automationScripts';
+import {
+  fetchAlarms as fetchAlarmsFromCloud,
+  fetchContacts as fetchContactsFromCloud,
+  fetchGroups as fetchGroupsFromCloud,
+  createAlarm as createAlarmInCloud,
+  updateAlarm as updateAlarmInCloud,
+  deleteAlarm as deleteAlarmFromCloud,
+  setAlarmArchived,
+  snoozeAlarm as snoozeAlarmInCloud,
+  retryAlarm as retryAlarmInCloud,
+  addContact as addContactInCloud,
+  deleteContact as deleteContactFromCloud,
+  saveGroup as saveGroupInCloud,
+  deleteGroup as deleteGroupFromCloud,
+  testContactViaWorker,
+  getWorkerUrl,
+  setWorkerUrl,
+  isQuotaError,
+  cacheAlarms,
+} from './firestore';
 
 // Labels for the customer-linked reminder reason
 const REASON_LABELS: Record<AlarmReason, string> = {
@@ -89,6 +109,7 @@ export default function App() {
   const [archivingAlarmId, setArchivingAlarmId] = useState<string | null>(null);
   const [loading, setLoading] = useState(() => !localStorage.getItem('cached_alarms'));
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [isConnected, setIsConnected] = useState(true);
   const [deletingAlarmId, setDeletingAlarmId] = useState<string | null>(null);
   const [retryingAlarmId, setRetryingAlarmId] = useState<string | null>(null);
   const [alarmToDelete, setAlarmToDelete] = useState<string | null>(null);
@@ -99,6 +120,7 @@ export default function App() {
   const [isQuotaExceeded, setIsQuotaExceeded] = useState(false);
   const [dismissQuotaBanner, setDismissQuotaBanner] = useState(false);
   const [showAutomationModal, setShowAutomationModal] = useState(false);
+  const [workerUrlInput, setWorkerUrlInput] = useState(() => getWorkerUrl());
   const [copiedScript, setCopiedScript] = useState<'gas' | 'cf' | null>(null);
   const [automationScriptType, setAutomationScriptType] = useState<'gas' | 'cf'>('gas');
   const [isSavingAlarm, setIsSavingAlarm] = useState(false);
@@ -115,6 +137,18 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setAppToast(null), duration);
   };
 
+  // Download a script file directly from the embedded code (no server needed
+  // on GitHub Pages: the old /api/script/* download links no longer exist).
+  const downloadScript = (code: string, fileName: string) => {
+    const blob = new Blob([code], { type: 'text/javascript;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   // Attachments State
   const [attachment, setAttachment] = useState<Attachment | null>(null);
   const [editAttachment, setEditAttachment] = useState<Attachment | null>(null);
@@ -125,27 +159,23 @@ export default function App() {
   const [testingContactId, setTestingContactId] = useState<string | null>(null);
   const [testContactResult, setTestContactResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
 
+  // The test message goes through the Cloudflare Worker (the browser never
+  // holds the bot token). The Worker URL is set in the 24/7 modal.
   const handleTestContact = async (chatId: string, name?: string) => {
     if (!chatId) return;
     setTestingContactId(chatId);
     setTestContactResult(null);
 
     try {
-      const res = await fetch('/api/contacts/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId, name })
-      });
-
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setTestContactResult({ id: chatId, success: true, message: data.message || "تم التحقق والاتصال بنجاح!" });
-      } else {
-        setTestContactResult({ id: chatId, success: false, message: data.error || "فشل التحقق من الاتصال." });
-      }
+      const data = await testContactViaWorker(chatId, name);
+      setTestContactResult({ id: chatId, success: true, message: data.message });
     } catch (error) {
       console.error("Test contact error:", error);
-      setTestContactResult({ id: chatId, success: false, message: "تعذر الاتصال بخدمة تليجرام." });
+      setTestContactResult({
+        id: chatId,
+        success: false,
+        message: error instanceof Error ? error.message : "فشل التحقق من الاتصال.",
+      });
     } finally {
       setTestingContactId(null);
     }
@@ -361,56 +391,37 @@ export default function App() {
 
     setIsUpdatingAlarm(true);
     try {
-      let lastError = "فشل تحديث التنبيه";
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const res = await fetch(`/api/alarms/${editingAlarm.id}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              time: dateTime.toISOString(),
-              message: editMessage,
-              chatIds: allChatIds,
-              repeat: editRepeat,
-              attachment: editAttachment,
-              active: true, // Reactivate it on update
-              // Keep the customer-linked reminder fields (edit form doesn't change them)
-              customerName: editingAlarm.customerName,
-              amount: editingAlarm.amount,
-              reason: editingAlarm.reason
-            })
-          });
-
-          if (res.ok) {
-            const updatedAlarm: Alarm = await res.json();
-            fetchRequestIdRef.current++;
-            setAlarms(prev => {
-              const next = prev.map(a => a.id === updatedAlarm.id ? updatedAlarm : a);
-              try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
-              return next;
-            });
-            setEditingAlarm(null);
-            setEditAttachment(null);
-            showToast("تم تحديث التنبيه بنجاح!", "success");
-            fetchAlarms(true);
-            return;
-          } else if (res.status >= 500 && attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 1500));
-            continue;
-          } else {
-            const err = await res.json().catch(() => ({}));
-            lastError = err.error || "فشل تحديث التنبيه";
-            break;
-          }
-        } catch (error) {
-          console.warn(`Update alarm attempt ${attempt} failed:`, error);
-          lastError = "حدث خطأ أثناء الاتصال بالخادم. يرجى المحاولة مرة أخرى.";
-          if (attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 1500));
-          }
-        }
-      }
-      showToast(lastError, "error");
+      const updatedAlarm = await updateAlarmInCloud({
+        ...editingAlarm,
+        time: dateTime.toISOString(),
+        message: editMessage,
+        chatIds: allChatIds,
+        repeat: editRepeat,
+        attachment: editAttachment,
+        active: true, // Reactivate it on update
+        // Keep the customer-linked reminder fields (edit form doesn't change them)
+        customerName: editingAlarm.customerName,
+        amount: editingAlarm.amount,
+        reason: editingAlarm.reason,
+      });
+      fetchRequestIdRef.current++;
+      setAlarms(prev => {
+        const next = prev.map(a => a.id === updatedAlarm.id ? updatedAlarm : a);
+        try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
+        return next;
+      });
+      setEditingAlarm(null);
+      setEditAttachment(null);
+      showToast("تم تحديث التنبيه بنجاح!", "success");
+      fetchAlarms(true);
+    } catch (error) {
+      console.warn("Update alarm failed:", error);
+      showToast(
+        isQuotaError(error)
+          ? "تم الوصول للحد اليومي المجاني لقاعدة البيانات. أُبقي التنبيه القديم كما هو."
+          : "حدث خطأ أثناء الاتصال بقاعدة البيانات. يرجى المحاولة مرة أخرى.",
+        "error"
+      );
     } finally {
       setIsUpdatingAlarm(false);
     }
@@ -429,26 +440,21 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  const fetchGroups = async (retries = 3) => {
+  const fetchGroups = async (retries = 2) => {
     try {
-      const res = await fetch('/api/groups');
-      if (res.headers.get('X-Firestore-Quota-Exceeded') === 'true') {
-        setIsQuotaExceeded(true);
-      } else if (res.headers.get('X-Firestore-Quota-Exceeded') === 'false') {
-        setIsQuotaExceeded(false);
-      }
-      if (res.ok) {
-        const data = await res.json();
-        setGroups(data);
-        try { localStorage.setItem('cached_groups', JSON.stringify(data)); } catch {}
-      } else if (retries > 0) {
-        setTimeout(() => fetchGroups(retries - 1), 3000);
-      }
+      const data = await fetchGroupsFromCloud();
+      setIsQuotaExceeded(false);
+      setGroups(data);
+      try { localStorage.setItem('cached_groups', JSON.stringify(data)); } catch {}
     } catch (error) {
+      if (isQuotaError(error)) {
+        setIsQuotaExceeded(true);
+        return;
+      }
       if (retries > 0) {
         setTimeout(() => fetchGroups(retries - 1), 3000);
       } else {
-        console.warn('Could not refresh groups from server:', error);
+        console.warn('Could not refresh groups from Firestore:', error);
       }
     }
   };
@@ -471,33 +477,14 @@ export default function App() {
         memberChatIds: groupMemberChatIds
       };
 
-      let res: Response;
-      if (editingGroup) {
-        res = await fetch(`/api/groups/${editingGroup.id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-      } else {
-        res = await fetch('/api/groups', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-      }
-
-      if (res.ok) {
-        setShowGroupModal(false);
-        setEditingGroup(null);
-        setGroupName('');
-        setGroupMemberChatIds([]);
-        setGroupColor('emerald');
-        showToast("تم حفظ المجموعة بنجاح!", "success");
-        fetchGroups();
-      } else {
-        const err = await res.json().catch(() => ({}));
-        showToast(err.error || "فشل حفظ المجموعة", "error");
-      }
+      await saveGroupInCloud(editingGroup ? { ...payload, id: editingGroup.id } : payload);
+      setShowGroupModal(false);
+      setEditingGroup(null);
+      setGroupName('');
+      setGroupMemberChatIds([]);
+      setGroupColor('emerald');
+      showToast("تم حفظ المجموعة بنجاح!", "success");
+      fetchGroups();
     } catch (err) {
       console.error("Error saving group:", err);
       showToast("حدث خطأ أثناء حفظ المجموعة", "error");
@@ -507,13 +494,9 @@ export default function App() {
   const handleDeleteGroup = async (id: string) => {
     setDeletingGroupId(id);
     try {
-      const res = await fetch(`/api/groups/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        fetchGroups();
-        showToast("تم حذف المجموعة", "success");
-      } else {
-        showToast("فشل حذف المجموعة", "error");
-      }
+      await deleteGroupFromCloud(id);
+      fetchGroups();
+      showToast("تم حذف المجموعة", "success");
     } catch (error) {
       console.error("Error deleting group:", error);
       showToast("حدث خطأ أثناء حذف المجموعة", "error");
@@ -553,26 +536,21 @@ export default function App() {
     setShowGroupModal(true);
   };
 
-  const fetchContacts = async (retries = 3) => {
+  const fetchContacts = async (retries = 2) => {
     try {
-      const res = await fetch('/api/contacts');
-      if (res.headers.get('X-Firestore-Quota-Exceeded') === 'true') {
-        setIsQuotaExceeded(true);
-      } else if (res.headers.get('X-Firestore-Quota-Exceeded') === 'false') {
-        setIsQuotaExceeded(false);
-      }
-      if (res.ok) {
-        const data = await res.json();
-        setContacts(data);
-        try { localStorage.setItem('cached_contacts', JSON.stringify(data)); } catch {}
-      } else if (retries > 0) {
-        setTimeout(() => fetchContacts(retries - 1), 3000);
-      }
+      const data = await fetchContactsFromCloud();
+      setIsQuotaExceeded(false);
+      setContacts(data);
+      try { localStorage.setItem('cached_contacts', JSON.stringify(data)); } catch {}
     } catch (error) {
+      if (isQuotaError(error)) {
+        setIsQuotaExceeded(true);
+        return;
+      }
       if (retries > 0) {
         setTimeout(() => fetchContacts(retries - 1), 3000);
       } else {
-        console.warn('Could not refresh contacts from server:', error);
+        console.warn('Could not refresh contacts from Firestore:', error);
       }
     }
   };
@@ -580,37 +558,30 @@ export default function App() {
   const fetchAlarms = async (hideLoading = false, retries = 3, reqId?: number) => {
     const currentReqId = reqId ?? ++fetchRequestIdRef.current;
     try {
-      const res = await fetch('/api/alarms');
+      const data = await fetchAlarmsFromCloud();
       if (currentReqId !== fetchRequestIdRef.current) return;
-      if (res.headers.get('X-Firestore-Quota-Exceeded') === 'true') {
-        setIsQuotaExceeded(true);
-      } else if (res.headers.get('X-Firestore-Quota-Exceeded') === 'false') {
-        setIsQuotaExceeded(false);
-      }
-      if (res.ok) {
-        const data = await res.json();
-        if (currentReqId !== fetchRequestIdRef.current) return;
-        setAlarms(data);
-        try { localStorage.setItem('cached_alarms', JSON.stringify(data)); } catch {}
-        setConnectionError(null);
-        if (!hideLoading) setLoading(false);
-        return;
-      } else if (retries > 0) {
-        setTimeout(() => fetchAlarms(hideLoading, retries - 1, currentReqId), 2500);
-        return;
-      } else if (!hideLoading && alarms.length === 0) {
-        setConnectionError('فشل الاتصال بالخادم. يرجى التحقق من اتصالك بالإنترنت.');
-      }
+      setIsQuotaExceeded(false);
+      setAlarms(data);
+      cacheAlarms(data);
+      setConnectionError(null);
+      setIsConnected(true);
+      if (!hideLoading) setLoading(false);
+      return;
     } catch (error) {
       if (currentReqId !== fetchRequestIdRef.current) return;
+      if (isQuotaError(error)) {
+        setIsQuotaExceeded(true);
+        if (!hideLoading) setLoading(false);
+        return;
+      }
       if (retries > 0) {
         setTimeout(() => fetchAlarms(hideLoading, retries - 1, currentReqId), 2500);
         return;
-      } else {
-        console.warn('Could not refresh alarms from server:', error);
-        if (!hideLoading && alarms.length === 0) {
-          setConnectionError('تعذر الوصول إلى الخلفية (Background Service). تأكد من أن الخادم قيد التشغيل.');
-        }
+      }
+      console.warn('Could not refresh alarms from Firestore:', error);
+      setIsConnected(false);
+      if (!hideLoading && alarms.length === 0) {
+        setConnectionError('فشل الاتصال بقاعدة البيانات. يرجى التحقق من اتصالك بالإنترنت.');
       }
     } finally {
       if (!hideLoading && retries === 0) setLoading(false);
@@ -678,79 +649,72 @@ export default function App() {
     setSavingStatusText('جاري الحفظ والجدولة...');
 
     try {
-      let lastError = "فشل في حفظ التنبيه. يرجى المحاولة مرة أخرى.";
+      const createdAlarm = await createAlarmInCloud({
+        time: dateTime.toISOString(),
+        message: message.trim(),
+        chatIds: allChatIds,
+        repeat,
+        attachment,
+        customerName: customerName.trim() || undefined,
+        amount: amount.trim() !== '' ? Number(amount) : undefined,
+        reason,
+      });
+      // Invalidate any older in-flight fetch so it can never overwrite the newly added alarm
+      fetchRequestIdRef.current++;
+      setAlarms(prev => {
+        const next = [...prev.filter(a => a.id !== createdAlarm.id), createdAlarm]
+          .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+        try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
+        return next;
+      });
 
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        if (attempt > 1) {
-          setSavingStatusText(`جاري إيقاظ الخادم وإعادة المحاولة (${attempt}/3)...`);
-        }
+      // Reset form (keep single contact auto-selected for convenience)
+      setMessage('');
+      setDate('');
+      setTime('');
+      setRepeat('none');
+      setManualChatIds('');
+      setCustomerName('');
+      setAmount('');
+      setReason('collection');
+      setSelectedContacts(contacts.length === 1 ? [contacts[0].id] : []);
+      setAttachment(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
 
-        try {
-          const res = await fetch('/api/alarms', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              time: dateTime.toISOString(),
-              message: message.trim(),
-              chatIds: allChatIds,
-              repeat,
-              attachment,
-              customerName: customerName.trim() || undefined,
-              amount: amount.trim() !== '' ? Number(amount) : undefined,
-              reason
-            })
-          });
-
-          if (res.ok) {
-            const createdAlarm: Alarm = await res.json();
-            const savedToCloud = res.headers.get('X-Saved-To-Cloud') !== 'false';
-            // Invalidate any older in-flight GET /api/alarms so it can never overwrite the newly added alarm
-            fetchRequestIdRef.current++;
-            setAlarms(prev => {
-              const next = [...prev.filter(a => a.id !== createdAlarm.id), createdAlarm]
-                .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
-              try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
-              return next;
-            });
-
-            // Reset form (keep single contact auto-selected for convenience)
-            setMessage('');
-            setDate('');
-            setTime('');
-            setRepeat('none');
-            setManualChatIds('');
-            setCustomerName('');
-            setAmount('');
-            setReason('collection');
-            setSelectedContacts(contacts.length === 1 ? [contacts[0].id] : []);
-            setAttachment(null);
-            if (fileInputRef.current) fileInputRef.current.value = '';
-
-            showToast(
-              savedToCloud
-                ? "تم حفظ وجدولة التنبيه بنجاح وسيصلك في موعده!"
-                : "تم حفظ التنبيه محلياً (مؤقتاً) — تأكد من الاتصال بالسحابة.",
-              savedToCloud ? "success" : "info"
-            );
-            return;
-          } else if (res.status >= 500 && attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 1800));
-            continue;
-          } else {
-            const errData = await res.json().catch(() => ({}));
-            lastError = errData.error || "فشل في حفظ التنبيه";
-            break;
-          }
-        } catch (error) {
-          console.warn(`Save alarm attempt ${attempt} failed:`, error);
-          lastError = "تعذر الاتصال بالخادم (قد يكون في وضع السكون). يرجى المحاولة مرة أخرى.";
-          if (attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 1800));
-          }
-        }
+      showToast("تم حفظ وجدولة التنبيه بنجاح وسيصلك في موعده!", "success");
+    } catch (error) {
+      if (isQuotaError(error)) {
+        // Quota exhausted: keep the alarm locally only (same as the old
+        // server did with a local_ id) so it is not lost. The Worker cannot
+        // see it until it is saved to Firestore after the quota resets.
+        setIsQuotaExceeded(true);
+        const localAlarm: Alarm = {
+          id: `local_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          time: dateTime.toISOString(),
+          message: message.trim(),
+          chatIds: allChatIds,
+          active: true,
+          repeat,
+          attachment: attachment || null,
+          customerName: customerName.trim() || undefined,
+          amount: amount.trim() !== '' ? Number(amount) : undefined,
+          reason,
+        };
+        fetchRequestIdRef.current++;
+        setAlarms(prev => {
+          const next = [...prev, localAlarm].sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+          try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
+          return next;
+        });
+        showToast("تم حفظ التنبيه محلياً (مؤقتاً) — تأكد من الاتصال بالسحابة.", "info");
+      } else {
+        console.warn("Save alarm failed:", error);
+        showToast(
+          error instanceof Error ? error.message : "فشل في حفظ التنبيه. يرجى المحاولة مرة أخرى.",
+          "error",
+          7000
+        );
       }
-
-      showToast(lastError, "error", 7000);
     } finally {
       setIsSavingAlarm(false);
       setSavingStatusText('');
@@ -776,26 +740,14 @@ export default function App() {
     }
 
     try {
-      const res = await fetch('/api/contacts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: contactName,
-          chatId: contactChatId
-        })
-      });
-
-      if (res.ok) {
-        setContactName('');
-        setContactChatId('');
-        showToast("تمت إضافة جهة الاتصال بنجاح", "success");
-        fetchContacts();
-      } else {
-        showToast("فشل في إضافة جهة الاتصال", "error");
-      }
+      await addContactInCloud(contactName, contactChatId);
+      setContactName('');
+      setContactChatId('');
+      showToast("تمت إضافة جهة الاتصال بنجاح", "success");
+      fetchContacts();
     } catch (error) {
       console.error('Error adding contact:', error);
-      showToast("حدث خطأ أثناء الاتصال بالخادم", "error");
+      showToast("حدث خطأ أثناء الاتصال بقاعدة البيانات", "error");
     }
   };
 
@@ -803,13 +755,9 @@ export default function App() {
     if (deletingContactId) return;
     setDeletingContactId(id);
     try {
-      const res = await fetch(`/api/contacts/${id}`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        fetchContacts();
-        setSelectedContacts(prev => prev.filter(cId => cId !== id));
-      }
+      await deleteContactFromCloud(id);
+      fetchContacts();
+      setSelectedContacts(prev => prev.filter(cId => cId !== id));
     } catch (error) {
       console.error('Error deleting contact:', error);
     } finally {
@@ -820,12 +768,8 @@ export default function App() {
     if (deletingAlarmId) return;
     setDeletingAlarmId(id);
     try {
-      const res = await fetch(`/api/alarms/${id}`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        fetchAlarms();
-      }
+      await deleteAlarmFromCloud(id);
+      fetchAlarms();
     } catch (error) {
       console.error('Error deleting alarm:', error);
     } finally {
@@ -837,19 +781,13 @@ export default function App() {
     if (archivingAlarmId) return;
     setArchivingAlarmId(id);
     try {
-      const res = await fetch(`/api/alarms/${id}/archive`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ archived }),
-      });
-      if (res.ok) {
-        fetchAlarms();
-      } else {
-        showToast("فشل تغيير حالة أرشيف التنبيه", "error");
-      }
+      const alarm = alarms.find(a => a.id === id);
+      if (!alarm) return;
+      await setAlarmArchived(alarm, archived);
+      fetchAlarms();
     } catch (error) {
       console.error('Error archiving alarm:', error);
-      showToast("حدث خطأ أثناء الاتصال بالخادم", "error");
+      showToast("حدث خطأ أثناء الاتصال بقاعدة البيانات", "error");
     } finally {
       setArchivingAlarmId(null);
     }
@@ -859,18 +797,14 @@ export default function App() {
     if (retryingAlarmId) return;
     setRetryingAlarmId(id);
     try {
-      const res = await fetch(`/api/alarms/${id}/retry`, {
-        method: 'POST'
-      });
-      if (res.ok) {
-        fetchAlarms();
-        showToast("تمت إعادة إرسال التنبيه", "success");
-      } else {
-        showToast("فشل في إعادة المحاولة", "error");
-      }
+      const alarm = alarms.find(a => a.id === id);
+      if (!alarm) return;
+      await retryAlarmInCloud(alarm);
+      fetchAlarms();
+      showToast("تمت إعادة جدولة التنبيه وسيُرسل خلال دقيقة", "success");
     } catch (error) {
       console.error('Error retrying alarm:', error);
-      showToast("حدث خطأ أثناء الاتصال بالخادم", "error");
+      showToast("حدث خطأ أثناء الاتصال بقاعدة البيانات", "error");
     } finally {
       setRetryingAlarmId(null);
     }
@@ -881,27 +815,20 @@ export default function App() {
     setSnoozingAlarmId(id);
     setSnoozeMenuFor(null);
     try {
-      const res = await fetch(`/api/alarms/${id}/snooze`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ option }),
+      const alarm = alarms.find(a => a.id === id);
+      if (!alarm) return;
+      const updatedAlarm = await snoozeAlarmInCloud(alarm, option);
+      fetchRequestIdRef.current++;
+      setAlarms(prev => {
+        const next = prev.map(a => a.id === updatedAlarm.id ? updatedAlarm : a);
+        try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
+        return next;
       });
-      if (res.ok) {
-        const updatedAlarm: Alarm = await res.json();
-        fetchRequestIdRef.current++;
-        setAlarms(prev => {
-          const next = prev.map(a => a.id === updatedAlarm.id ? updatedAlarm : a);
-          try { localStorage.setItem('cached_alarms', JSON.stringify(next)); } catch {}
-          return next;
-        });
-        const label = option === '15m' ? '15 دقيقة' : option === '1h' ? 'ساعة' : 'بكره';
-        showToast(`تم تأجيل التنبيه ${label}`, "success");
-      } else {
-        showToast("فشل تأجيل التنبيه", "error");
-      }
+      const label = option === '15m' ? '15 دقيقة' : option === '1h' ? 'ساعة' : 'بكره';
+      showToast(`تم تأجيل التنبيه ${label}`, "success");
     } catch (error) {
       console.error('Error snoozing alarm:', error);
-      showToast("حدث خطأ أثناء الاتصال بالخادم", "error");
+      showToast("حدث خطأ أثناء الاتصال بقاعدة البيانات", "error");
     } finally {
       setSnoozingAlarmId(null);
     }
@@ -1551,11 +1478,10 @@ return (
               <ServerCrash size={20} />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-red-800 dark:text-red-400">فقدان الاتصال بالخادم</h3>
+              <h3 className="text-sm font-bold text-red-800 dark:text-red-400">فقدان الاتصال بقاعدة البيانات</h3>
               <p className="text-xs text-red-600 mt-1 dark:text-red-300">{connectionError}</p>
               <ul className="text-[11px] text-red-500 mt-2 list-disc list-inside dark:text-red-400/80">
                 <li>تحقق من اتصالك بالإنترنت.</li>
-                <li>تأكد من عمل خدمة الخلفية (Background Service).</li>
                 <li>إذا استمرت المشكلة، قم بتحديث الصفحة.</li>
               </ul>
             </div>
@@ -1630,12 +1556,12 @@ return (
             
             {/* Status Indicators Group */}
             <div className="flex items-center gap-2 pt-2 sm:pt-0 sm:border-r border-slate-200 sm:pr-8 dark:border-slate-700">
-              <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 rounded-lg border border-emerald-100 dark:bg-emerald-950/40 dark:border-emerald-900/50" title="الخادم متصل ويعمل بنبضات Keep-Alive تلقائية كل 45 ثانية">
+              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${isConnected ? 'bg-emerald-50 border-emerald-100 dark:bg-emerald-950/40 dark:border-emerald-900/50' : 'bg-red-50 border-red-200 dark:bg-red-950/40 dark:border-red-900/50'}`} title={isConnected ? 'متصل بقاعدة البيانات (Firestore)' : 'تعذر الاتصال بقاعدة البيانات'}>
                 <div className="relative flex h-2 w-2">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                  <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${isConnected ? 'bg-emerald-400' : 'bg-red-400'}`}></span>
+                  <span className={`relative inline-flex rounded-full h-2 w-2 ${isConnected ? 'bg-emerald-500' : 'bg-red-500'}`}></span>
                 </div>
-                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">الخادم متيقظ (نشط)</span>
+                <span className={`text-[11px] font-bold ${isConnected ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'}`}>{isConnected ? 'متصل بقاعدة البيانات' : 'غير متصل'}</span>
               </div>
               {notificationPermission === 'granted' && (
                 <div className="flex items-center gap-1.5 px-2.5 py-1 bg-slate-50 text-slate-600 rounded-lg border border-slate-100 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700/50" title="إشعارات المتصفح مفعلة">
@@ -3227,7 +3153,7 @@ return (
                     </h3>
                     <ol className="list-decimal list-inside space-y-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300 pr-1">
                       <li>
-                        افتح <a href="https://script.google.com/home/start" target="_blank" rel="noreferrer" className="text-emerald-600 dark:text-emerald-400 font-bold underline inline-flex items-center gap-1">منصة Google Apps Script <ExternalLink size={12} /></a> (مسجلة بنفس بريدك في جوجل <strong className="font-mono text-slate-800 dark:text-slate-200">cowshedelnour@gmail.com</strong>).
+                        افتح <a href="https://script.google.com/home/start" target="_blank" rel="noreferrer" className="text-emerald-600 dark:text-emerald-400 font-bold underline inline-flex items-center gap-1">منصة Google Apps Script <ExternalLink size={12} /></a> (بنفس بريد جوجل الخاص بك).
                       </li>
                       <li>
                         اضغط على <strong>"مشروع جديد" (New Project)</strong>، واحذف أي نص موجود والصق الكود الجاهز بالأسفل، ثم اضغط على زر الحفظ (أيقونة القرص 💾).
@@ -3277,14 +3203,14 @@ return (
                             </>
                           )}
                         </button>
-                        <a
-                          href="/api/script/google-apps-script"
-                          download="google-apps-script.js"
+                        <button
+                          type="button"
+                          onClick={() => downloadScript(GOOGLE_APPS_SCRIPT_CODE, 'google-apps-script.js')}
                           className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all border border-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:border-slate-600"
                         >
                           <Download size={14} />
                           <span>تحميل الملف</span>
-                        </a>
+                        </button>
                       </div>
                     </div>
                     <pre className="p-3.5 bg-slate-900 text-slate-200 rounded-2xl text-[11px] font-mono overflow-x-auto max-h-56 leading-relaxed border border-slate-800" dir="ltr">
@@ -3307,9 +3233,43 @@ return (
                         اضغط <strong>Create Application</strong> ثم <strong>Create Worker</strong> والصق الكود بالأسفل واضغط <strong>Deploy</strong>.
                       </li>
                       <li>
+                        من تبويب <strong>Settings</strong> ← <strong>Variables</strong> أضف متغيرين (فعّل Encrypt لكل منهما): <code className="font-mono font-bold">TELEGRAM_BOT_TOKEN</code> (توكن البوت من BotFather) و <code className="font-mono font-bold">FIREBASE_API_KEY</code> (مفتاح Firebase من ملف firebase-applet-config.json). من غيرهما لن يرسل الـ Worker شيئاً.
+                      </li>
+                      <li>
                         من تبويب <strong>Settings / Triggers</strong>، اضغط <strong>Add Cron Trigger</strong> واكتب: <code className="font-mono font-bold bg-slate-200 px-1 py-0.5 rounded dark:bg-slate-700">* * * * *</code> (كل دقيقة).
                       </li>
                     </ol>
+                  </div>
+
+                  {/* Worker URL setting (needed for the "اختبار" button) */}
+                  <div className="space-y-2 bg-slate-50 border border-slate-200 rounded-2xl p-4 dark:bg-slate-800/60 dark:border-slate-700">
+                    <h3 className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                      <SendHorizontal size={16} className="text-teal-500" />
+                      رابط الـ Worker (لزر "اختبار" بجانب جهات الاتصال)
+                    </h3>
+                    <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      بعد نشر الـ Worker، الصق رابطه هنا (مثل https://next-alarm.&lt;...&gt;.workers.dev). يُحفظ في متصفحك فقط ولا يُرفع لأي مكان.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={workerUrlInput}
+                        onChange={(e) => setWorkerUrlInput(e.target.value)}
+                        placeholder="https://next-alarm.<...>.workers.dev"
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono dark:bg-slate-900 dark:border-slate-600 dark:text-slate-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWorkerUrl(workerUrlInput);
+                          showToast(workerUrlInput.trim() ? "تم حفظ رابط الـ Worker" : "تم مسح رابط الـ Worker", "success");
+                        }}
+                        className="px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold transition-all shrink-0"
+                      >
+                        حفظ الرابط
+                      </button>
+                    </div>
                   </div>
 
                   {/* Code Box with Copy */}
@@ -3341,14 +3301,14 @@ return (
                             </>
                           )}
                         </button>
-                        <a
-                          href="/api/script/cloudflare-worker"
-                          download="cloudflare-worker.js"
+                        <button
+                          type="button"
+                          onClick={() => downloadScript(CLOUDFLARE_WORKER_CODE, 'cloudflare-worker.js')}
                           className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all border border-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:border-slate-600"
                         >
                           <Download size={14} />
                           <span>تحميل الملف</span>
-                        </a>
+                        </button>
                       </div>
                     </div>
                     <pre className="p-3.5 bg-slate-900 text-slate-200 rounded-2xl text-[11px] font-mono overflow-x-auto max-h-56 leading-relaxed border border-slate-800" dir="ltr">

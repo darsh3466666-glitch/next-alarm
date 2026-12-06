@@ -156,129 +156,413 @@ function doGet(e) {
 }`;
 
 export const CLOUDFLARE_WORKER_CODE = `/**
- * Cloudflare Worker - إرسال تنبيهات تليجرام 24/7 كل دقيقة (Cron Trigger)
- * مجاني: 100,000 استدعاء يومياً
+ * ============================================================================
+ * Cloudflare Worker — المُرسِل الرسمي لـ NEXT ALARM (نموذج GitHub Pages)
+ * ============================================================================
+ * هذا الـ Worker هو الذي يرسل التنبيهات إلى تليجرام كل دقيقة، حتى لو كان
+ * جهازك مغلقاً. الواجهة (GitHub Pages) لا تستطيع الإرسال بنفسها لأنها
+ * صفحة ثابتة، والتوكن يعيش هنا فقط ولا يظهر في الكود أو المتصفح أبداً.
+ *
+ * الإعداد (مرة واحدة):
+ *   الطريقة الأسهل — من لوحة Cloudflare:
+ *     1. افتح https://workers.cloudflare.com وأنشئ Worker جديداً.
+ *     2. الصق هذا الملف كاملاً واضغط Deploy.
+ *     3. من Settings ← Variables أضف متغيرين (Encrypt):
+ *          TELEGRAM_BOT_TOKEN = توكن البوت من BotFather
+ *          FIREBASE_API_KEY   = مفتاح Firebase من firebase-applet-config.json
+ *     4. من Triggers أضف Cron Trigger بقيمة: * * * * * (كل دقيقة)
+ *
+ *   أو من سطر الأوامر (بعد \`npm i -g wrangler\` و \`wrangler login\`):
+ *     wrangler secret put TELEGRAM_BOT_TOKEN
+ *     wrangler secret put FIREBASE_API_KEY
+ *     wrangler deploy
+ *
+ *   لاختبار الاتصال من الواجهة: الصق رابط الـ Worker في نافذة "تشغيل 24/7"
+ *   داخل التطبيق، ثم استخدم زر "اختبار" بجانب أي جهة اتصال.
+ *
+ * الخطة المجانية: 100,000 استدعاء يومياً (يكفي لفحص كل دقيقة).
+ * ============================================================================
  */
+
 const CONFIG = {
   PROJECT_ID: "gen-lang-client-0018644299",
   DATABASE_ID: "ai-studio-2202ebb2-d800-4cfc-9928-50976c417b8a",
+  // Placeholders only — the real values come from Worker secrets (env).
+  // Never write a real token or key in this file.
   API_KEY: "YOUR_FIREBASE_API_KEY",
   TELEGRAM_BOT_TOKEN: "YOUR_TELEGRAM_BOT_TOKEN",
 };
 
-export default {
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(handleAlarms());
-  },
-  async fetch(request, env, ctx) {
-    const result = await handleAlarms();
-    return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });
+// Alarms up to 24h late are still sent (matches Google Apps Script).
+const SEND_WINDOW_MS = 24 * 60 * 60 * 1000;
+// Skip an alarm sent less than 10 minutes ago (duplicate-send guard).
+const DEDUP_WINDOW_MS = 10 * 60 * 1000;
+
+function getSecrets(env) {
+  const token = (env && env.TELEGRAM_BOT_TOKEN) || CONFIG.TELEGRAM_BOT_TOKEN;
+  const apiKey = (env && env.FIREBASE_API_KEY) || CONFIG.API_KEY;
+  return { token, apiKey };
+}
+
+function secretsConfigured(secrets) {
+  return (
+    secrets.token &&
+    secrets.token !== "YOUR_TELEGRAM_BOT_TOKEN" &&
+    secrets.apiKey &&
+    secrets.apiKey !== "YOUR_FIREBASE_API_KEY"
+  );
+}
+
+function firestoreBase(secrets) {
+  return \`https://firestore.googleapis.com/v1/projects/\${CONFIG.PROJECT_ID}/databases/\${CONFIG.DATABASE_ID}\`;
+}
+
+// --- Firestore REST value converters (plain JS <-> REST format) ---
+function toValue(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === "string") return { stringValue: v };
+  if (typeof v === "boolean") return { booleanValue: v };
+  if (typeof v === "number") {
+    return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
   }
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(toValue) } };
+  if (typeof v === "object") {
+    const fields = {};
+    for (const [k, val] of Object.entries(v)) {
+      if (val !== undefined) fields[k] = toValue(val);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(v) };
+}
+
+function fromValue(v) {
+  if (!v || typeof v !== "object") return null;
+  if ("stringValue" in v) return v.stringValue;
+  if ("booleanValue" in v) return v.booleanValue;
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return v.doubleValue;
+  if ("nullValue" in v) return null;
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(fromValue);
+  if ("mapValue" in v) {
+    const out = {};
+    for (const [k, val] of Object.entries(v.mapValue.fields || {})) out[k] = fromValue(val);
+    return out;
+  }
+  return null;
+}
+
+function fieldsToDoc(fields) {
+  const out = {};
+  for (const [k, v] of Object.entries(fields || {})) out[k] = fromValue(v);
+  return out;
+}
+
+function docToFields(doc) {
+  const fields = {};
+  for (const [k, v] of Object.entries(doc)) {
+    if (v !== undefined) fields[k] = toValue(v);
+  }
+  return { fields };
+}
+
+function isRecurring(repeat) {
+  return repeat === "daily" || repeat === "weekly" || repeat === "monthly";
+}
+
+function nextRecurringTime(alarmTime, repeat, now) {
+  const nextTime = new Date(alarmTime);
+  while (nextTime.getTime() <= now) {
+    if (repeat === "daily") nextTime.setDate(nextTime.getDate() + 1);
+    else if (repeat === "weekly") nextTime.setDate(nextTime.getDate() + 7);
+    else if (repeat === "monthly") nextTime.setMonth(nextTime.getMonth() + 1);
+  }
+  return nextTime.toISOString();
+}
+
+function telegramErrorMessage(errText, chatId) {
+  if (errText.includes("chat not found")) {
+    return \`المعرف (\${chatId}) غير موجود أو لم يقم المستلم ببدء محادثة مع البوت (/start) أولاً.\`;
+  }
+  if (errText.includes("bot was blocked")) {
+    return \`قام المستلم صاحب المعرف (\${chatId}) بحظر البوت.\`;
+  }
+  return \`فشل الإرسال إلى المعرف (\${chatId}): \${errText}\`;
+}
+
+function dataUrlToBlob(dataUrl, fileName) {
+  const comma = dataUrl.indexOf(",");
+  const meta = dataUrl.slice(0, comma);
+  const b64 = dataUrl.slice(comma + 1);
+  const mime = (meta.match(/data:(.*?);base64/) || [])[1] || "application/octet-stream";
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  return { blob: new Blob([bytes], { type: mime }), fileName: fileName || "document" };
+}
+
+async function sendToTelegram(secrets, chatId, text, attachment) {
+  const base = \`https://api.telegram.org/bot\${secrets.token}\`;
+  if (attachment && attachment.fileData) {
+    try {
+      const { blob, fileName } = dataUrlToBlob(attachment.fileData, attachment.fileName);
+      const form = new FormData();
+      form.append("chat_id", chatId);
+      form.append("caption", text);
+      form.append("document", blob, fileName);
+      const res = await fetch(\`\${base}/sendDocument\`, { method: "POST", body: form });
+      if (res.ok) return { ok: true };
+      // Fall back to a plain message so the reminder itself is never lost
+      // just because the attachment could not be delivered.
+      const fallback = await fetch(\`\${base}/sendMessage\`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text: text + "\\n(تعذر إرسال المرفق)" }),
+      });
+      if (fallback.ok) return { ok: true, attachmentFailed: true };
+      return { ok: false, error: await fallback.text() };
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
+  }
+  try {
+    const res = await fetch(\`\${base}/sendMessage\`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+    if (res.ok) return { ok: true };
+    return { ok: false, error: await res.text() };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export default {
+  // Runs automatically every minute via Cron Trigger.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(handleAlarms(env));
+  },
+
+  // Manual trigger (browser or cron service) or test endpoint (?test=<chatId>).
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const testChatId = url.searchParams.get("test");
+    if (testChatId) {
+      const result = await handleTest(testChatId, env);
+      return new Response(JSON.stringify(result), {
+        status: result.success ? 200 : 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    const result = await handleAlarms(env);
+    return new Response(JSON.stringify(result), {
+      headers: { "Content-Type": "application/json" },
+    });
+  },
 };
 
-async function handleAlarms() {
-  const url = "https://firestore.googleapis.com/v1/projects/" + CONFIG.PROJECT_ID + "/databases/" + CONFIG.DATABASE_ID + "/documents:runQuery?key=" + CONFIG.API_KEY;
-  const payload = {
+// Test endpoint used by the app's "اختبار" button.
+// Only chat IDs that exist in the saved contacts can be tested.
+async function handleTest(chatId, env) {
+  const secrets = getSecrets(env);
+  if (!secretsConfigured(secrets)) {
+    return { success: false, error: "توكن تليجرام غير مهيأ في الـ Worker." };
+  }
+  try {
+    const url = \`\${firestoreBase(secrets)}/documents:runQuery?key=\${secrets.apiKey}\`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: "contacts" }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: "chatId" },
+              op: "EQUAL",
+              value: { stringValue: chatId },
+            },
+          },
+          limit: 1,
+        },
+      }),
+    });
+    if (!res.ok) return { success: false, error: "تعذر الوصول إلى قاعدة البيانات." };
+    const results = await res.json();
+    const doc = (results || []).find((r) => r.document && r.document.fields);
+    if (!doc) {
+      return { success: false, error: \`المعرف (\${chatId}) غير موجود في جهات الاتصال.\` };
+    }
+    const name = doc.document.fields.name?.stringValue || chatId;
+    const text = \`🔔 تجربة اتصال من نظام التنبيهات:\\nتم التحقق من الاتصال بنجاح مع (\${name})! 🎉\`;
+    const sent = await sendToTelegram(secrets, chatId, text, null);
+    if (sent.ok) {
+      return { success: true, message: \`تم إرسال رسالة الاختبار بنجاح إلى \${name}!\` };
+    }
+    return { success: false, error: telegramErrorMessage(sent.error || "", chatId) };
+  } catch (err) {
+    return { success: false, error: "فشل الاتصال بخدمة تليجرام." };
+  }
+}
+
+async function handleAlarms(env) {
+  const secrets = getSecrets(env);
+  if (!secretsConfigured(secrets)) {
+    return { success: false, error: "TELEGRAM_BOT_TOKEN / FIREBASE_API_KEY are not configured in the Worker." };
+  }
+
+  const url = \`\${firestoreBase(secrets)}/documents:runQuery?key=\${secrets.apiKey}\`;
+  const queryPayload = {
     structuredQuery: {
       from: [{ collectionId: "alarms" }],
       where: {
         fieldFilter: {
           field: { fieldPath: "active" },
           op: "EQUAL",
-          value: { booleanValue: true }
-        }
-      }
-    }
+          value: { booleanValue: true },
+        },
+      },
+    },
   };
 
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(queryPayload),
     });
-    if (!res.ok) return { success: false, error: await res.text() };
+    if (!res.ok) {
+      return { success: false, error: await res.text() };
+    }
 
     const results = await res.json();
     const now = Date.now();
+    const nowIso = new Date().toISOString();
     let sentCount = 0;
+    let failedCount = 0;
 
     for (const item of results) {
       if (!item.document || !item.document.fields) continue;
-      const docPath = item.document.name;
+      const docPath = item.document.name; // projects/.../databases/.../documents/alarms/<id>
       const docUpdateTime = item.document.updateTime;
       const docId = docPath.split("/").pop();
-      const fields = item.document.fields;
-      const timeStr = fields.time?.stringValue;
-      const message = fields.message?.stringValue || "";
-      const active = fields.active?.booleanValue || false;
-      const repeat = fields.repeat?.stringValue || "none";
-      const lastExecutedStr = fields.lastExecuted?.stringValue;
+      const alarm = fieldsToDoc(item.document.fields);
 
-      if (!active || !timeStr || !message) continue;
-      if (lastExecutedStr && (now - new Date(lastExecutedStr).getTime() < 300000)) continue;
+      if (alarm.tombstone || !alarm.active || !alarm.time || !alarm.message) continue;
+      const lastExecutedStr = alarm.lastExecuted || null;
+      if (lastExecutedStr && now - new Date(lastExecutedStr).getTime() < DEDUP_WINDOW_MS) continue;
 
-      let chatIds = [];
-      if (fields.chatIds?.arrayValue?.values) {
-        chatIds = fields.chatIds.arrayValue.values.map(v => v.stringValue).filter(Boolean);
-      }
+      let chatIds = Array.isArray(alarm.chatIds) ? alarm.chatIds.filter(Boolean) : [];
       if (chatIds.length === 0) continue;
 
-      const alarmTime = new Date(timeStr).getTime();
+      const alarmTime = new Date(alarm.time).getTime();
+      if (alarmTime > now || now - alarmTime >= SEND_WINDOW_MS) continue;
 
-      if (alarmTime <= now && (now - alarmTime) < 86400000) {
-        const nowIso = new Date().toISOString();
-        const precondition = docUpdateTime ? "&currentDocument.updateTime=" + encodeURIComponent(docUpdateTime) : "";
+      const recurring = isRecurring(alarm.repeat);
+      const precondition = docUpdateTime
+        ? \`&currentDocument.updateTime=\${encodeURIComponent(docUpdateTime)}\`
+        : "";
 
-        if (repeat === 'daily' || repeat === 'weekly' || repeat === 'monthly') {
-          const nextTime = new Date(alarmTime);
-          while (nextTime.getTime() <= now) {
-            if (repeat === 'daily') nextTime.setDate(nextTime.getDate() + 1);
-            else if (repeat === 'weekly') nextTime.setDate(nextTime.getDate() + 7);
-            else if (repeat === 'monthly') nextTime.setMonth(nextTime.getMonth() + 1);
-          }
-          const patchRes = await fetch("https://firestore.googleapis.com/v1/" + docPath + "?updateMask.fieldPaths=time&updateMask.fieldPaths=lastExecuted" + precondition + "&key=" + CONFIG.API_KEY, {
+      // 1. Lock BEFORE sending so no other sender can send the same alarm.
+      if (recurring) {
+        const nextTime = nextRecurringTime(alarmTime, alarm.repeat, now);
+        const patchRes = await fetch(
+          \`https://firestore.googleapis.com/v1/\${docPath}?updateMask.fieldPaths=time&updateMask.fieldPaths=lastExecuted&updateMask.fieldPaths=error\${precondition}&key=\${secrets.apiKey}\`,
+          {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               fields: {
-                time: { stringValue: nextTime.toISOString() },
-                lastExecuted: { stringValue: nowIso }
-              }
-            })
-          });
-          if (!patchRes.ok) continue;
-        } else {
-          const delRes = await fetch("https://firestore.googleapis.com/v1/" + docPath + "?key=" + CONFIG.API_KEY + precondition, {
-            method: "DELETE"
-          });
-          if (!delRes.ok) continue;
+                time: { stringValue: nextTime },
+                lastExecuted: { stringValue: nowIso },
+                error: { nullValue: null },
+              },
+            }),
+          }
+        );
+        if (!patchRes.ok) continue; // Another sender won the lock.
+        alarm.time = nextTime;
+      } else {
+        // One-time: move to history first (archived=false until the send succeeds),
+        // then delete from the active collection. The delete is the atomic lock:
+        // if it fails, another sender already took this alarm.
+        const finished = {
+          ...alarm,
+          active: false,
+          lastExecuted: nowIso,
+          archived: false,
+          error: null,
+        };
+        delete finished.id;
+        const historyUrl = \`\${firestoreBase(secrets)}/documents/alarms_history/\${docId}?key=\${secrets.apiKey}\`;
+        const historyRes = await fetch(historyUrl, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(docToFields(finished)),
+        });
+        if (!historyRes.ok) continue;
+        const delRes = await fetch(
+          \`https://firestore.googleapis.com/v1/\${docPath}?key=\${secrets.apiKey}\${precondition}\`,
+          { method: "DELETE" }
+        );
+        if (!delRes.ok) continue; // Another sender won the lock.
+      }
 
-          fields.active = { booleanValue: false };
-          fields.lastExecuted = { stringValue: nowIso };
-          const historyUrl = "https://firestore.googleapis.com/v1/projects/" + CONFIG.PROJECT_ID + "/databases/" + CONFIG.DATABASE_ID + "/documents/alarms_history/" + docId + "?key=" + CONFIG.API_KEY;
+      // 2. Send to Telegram.
+      const text = \`⏰ تنبيه من فريق العمل:\\n\${alarm.message}\`;
+      let hasError = false;
+      let errorMessage = "";
+      let anySent = false;
+      for (const chatId of chatIds) {
+        const sent = await sendToTelegram(secrets, chatId, text, alarm.attachment || null);
+        if (sent.ok) {
+          anySent = true;
+        } else {
+          hasError = true;
+          errorMessage = telegramErrorMessage(sent.error || "", chatId);
+          console.error(\`Failed to send alarm \${docId} to \${chatId}:\`, sent.error);
+        }
+      }
+
+      // 3. Record the outcome.
+      if (!recurring) {
+        const historyUrl = \`\${firestoreBase(secrets)}/documents/alarms_history/\${docId}?key=\${secrets.apiKey}\`;
+        if (!hasError && anySent) {
+          // Auto-archive: a successfully sent one-time alarm moves straight
+          // to the Archive tab with no manual press.
           await fetch(historyUrl, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ fields })
+            body: JSON.stringify({ fields: { archived: { booleanValue: true } } }),
           });
+          sentCount++;
+        } else {
+          // Failed send: keep the error visible and un-archived so it stays
+          // retryable from the app instead of disappearing into the archive.
+          await fetch(historyUrl, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fields: { error: { stringValue: errorMessage || "فشل الإرسال" } } }),
+          });
+          failedCount++;
         }
-
-        const text = "⏰ تنبيه من فريق العمل:\\n" + message;
-        for (const chatId of chatIds) {
-          try {
-            await fetch("https://api.telegram.org/bot" + CONFIG.TELEGRAM_BOT_TOKEN + "/sendMessage", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ chat_id: chatId, text })
-            });
-          } catch (e) {}
-        }
+      } else if (hasError) {
+        await fetch(
+          \`https://firestore.googleapis.com/v1/\${docPath}?updateMask.fieldPaths=error&key=\${secrets.apiKey}\`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fields: { error: { stringValue: errorMessage } } }),
+          }
+        );
+        failedCount++;
+      } else if (anySent) {
         sentCount++;
       }
     }
-    return { success: true, sentCount, timestamp: new Date().toISOString() };
+
+    return { success: true, sentCount, failedCount, timestamp: new Date().toISOString() };
   } catch (err) {
     return { success: false, error: String(err) };
   }
-}`;
+}
+`;

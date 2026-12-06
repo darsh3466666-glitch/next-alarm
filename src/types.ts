@@ -17,6 +17,8 @@ export interface Alarm {
   attachment?: Attachment | null;
   error?: string | null;
   archived?: boolean;
+  // Set by the Cloudflare Worker when an alarm is sent (ISO string).
+  lastExecuted?: string | null;
   // Customer-linked reminder (optional): which customer this reminder is about,
   // the expected amount in EGP, and why (collection / call / appointment / other).
   customerName?: string;
