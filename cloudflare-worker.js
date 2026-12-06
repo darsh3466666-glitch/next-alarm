@@ -23,11 +23,12 @@
  *   لاختبار الاتصال من الواجهة: الصق رابط الـ Worker في نافذة "تشغيل 24/7"
  *   داخل التطبيق، ثم استخدم زر "اختبار" بجانب أي جهة اتصال.
  *
- * الملخص الصباحي: كل يوم الساعة 08:00 بتوقيت القاهرة يرسل الـ Worker لكل
- * جهة اتصال رسالة واحدة بقائمة تنبيهاتها المجدولة لذلك اليوم وإجمالي
- * مبالغها (مرة واحدة لكل جهة في اليوم، ويُسجَّل في meta/morning_summary).
- * للتجربة فوراً: افتح رابط الـ Worker مع ?summary=1 (يرسل ملخص اليوم
- * مرة واحدة فقط، ويستهلك إرسال اليوم).
+ * الملخص الصباحي: كل يوم الساعة 08:00 بتوقيت القاهرة يرسل الـ Worker
+ * رسالة واحدة إلى جهة اتصال "مكتب النور" فقط، بقائمة كل التنبيهات
+ * المجدولة لذلك اليوم (مرتبة حسب الوقت، مع اسم المستلم والعميل والمبلغ
+ * والسبب) وإجمالي المبالغ. مرة واحدة في اليوم (تُسجَّل في
+ * meta/morning_summary). للتجربة فوراً: افتح رابط الـ Worker مع
+ * ?summary=1 (يرسل ملخص اليوم مرة واحدة فقط، ويستهلك إرسال اليوم).
  *
  * الخطة المجانية: 100,000 استدعاء يومياً (يكفي لفحص كل دقيقة).
  * ============================================================================
@@ -51,8 +52,11 @@ const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 // Cairo time, listing that recipient's alarms scheduled for today plus the
 // total of their amounts. Sent once per chat ID per day (logged in the
 // Firestore document meta/morning_summary). Manual test: GET ?summary=1.
+// The summary goes ONLY to the "مكتب النور" contact (looked up by name in
+// the contacts collection at send time — no chat ID is hardcoded here).
 const SUMMARY_HOUR_CAIRO = 8;
 const SUMMARY_LOG_DOC = "meta/morning_summary";
+const SUMMARY_OFFICE_NAME = "مكتب النور";
 
 function getSecrets(env) {
   const token = (env && env.TELEGRAM_BOT_TOKEN) || CONFIG.TELEGRAM_BOT_TOKEN;
@@ -178,8 +182,9 @@ function formatAmount(n) {
   return Number(n).toLocaleString("en-US");
 }
 
-function summaryLine(alarm, timeStr) {
+function summaryLine(alarm, timeStr, recipientNames) {
   const bits = [];
+  if (recipientNames) bits.push(recipientNames);
   if (alarm.customerName) bits.push(alarm.customerName);
   if (alarm.reason && REASON_LABELS[alarm.reason]) bits.push(REASON_LABELS[alarm.reason]);
   if (typeof alarm.amount === "number" && alarm.amount > 0) bits.push(`${formatAmount(alarm.amount)} جنيه`);
@@ -188,9 +193,11 @@ function summaryLine(alarm, timeStr) {
   return `• ${timeStr} — ${alarm.message}`;
 }
 
-// Group today's active alarms (from a Firestore runQuery snapshot) per recipient.
-function buildSummaryGroups(items, todayStr) {
-  const groups = new Map();
+// All of today's active alarms (from a Firestore runQuery snapshot),
+// sorted by time. The send loop may mutate the snapshot's alarms, so this
+// runs before it.
+function collectTodaysAlarms(items, todayStr) {
+  const list = [];
   for (const item of items) {
     if (!item.document || !item.document.fields) continue;
     const alarm = fieldsToDoc(item.document.fields);
@@ -199,19 +206,49 @@ function buildSummaryGroups(items, todayStr) {
     if (chatIds.length === 0) continue;
     const parts = cairoParts(new Date(alarm.time));
     if (parts.date !== todayStr) continue;
-    for (const chatId of chatIds) {
-      if (!groups.has(chatId)) groups.set(chatId, []);
-      groups.get(chatId).push({ alarm, timeStr: parts.time });
-    }
+    list.push({ alarm, timeStr: parts.time });
   }
-  for (const list of groups.values()) {
-    list.sort((a, b) => a.alarm.time.localeCompare(b.alarm.time));
-  }
-  return groups;
+  list.sort((a, b) => a.alarm.time.localeCompare(b.alarm.time));
+  return list;
 }
 
-function buildSummaryText(list, todayLabel) {
-  const lines = list.map(({ alarm, timeStr }) => summaryLine(alarm, timeStr));
+// chatId -> contact name, for labeling who each alarm is assigned to.
+async function fetchContactsMap(secrets) {
+  const map = new Map();
+  try {
+    const res = await fetch(`${firestoreBase(secrets)}/documents:runQuery?key=${secrets.apiKey}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ structuredQuery: { from: [{ collectionId: "contacts" }] } }),
+    });
+    if (!res.ok) return map;
+    const results = await res.json();
+    for (const item of results || []) {
+      if (!item.document || !item.document.fields) continue;
+      const contact = fieldsToDoc(item.document.fields);
+      if (contact.chatId && contact.name) map.set(String(contact.chatId), String(contact.name));
+    }
+  } catch (e) {
+    // Contacts are only labels — a failed lookup must not block the summary.
+  }
+  return map;
+}
+
+function findOfficeChatId(contactsMap) {
+  for (const [chatId, name] of contactsMap) {
+    if (name.trim() === SUMMARY_OFFICE_NAME) return chatId;
+  }
+  for (const [chatId, name] of contactsMap) {
+    if (name.includes(SUMMARY_OFFICE_NAME)) return chatId;
+  }
+  return null;
+}
+
+function buildSummaryText(list, todayLabel, contactsMap) {
+  const lines = list.map(({ alarm, timeStr }) => {
+    const names = [...new Set((alarm.chatIds || []).map((id) => contactsMap.get(String(id))).filter(Boolean))].join("، ");
+    return summaryLine(alarm, timeStr, names || null);
+  });
   const total = list.reduce((s, { alarm }) => s + (typeof alarm.amount === "number" ? alarm.amount : 0), 0);
   const hasAmount = list.some(({ alarm }) => typeof alarm.amount === "number" && alarm.amount > 0);
   const countText = list.length === 1 ? "تنبيه واحد" : `${list.length} تنبيهات`;
@@ -240,48 +277,45 @@ async function writeSummaryLog(secrets, log, updateTime) {
   return res.ok;
 }
 
-// Sends today's summary to each recipient once per day. Runs inside the
+// Sends today's summary to the office only, once per day. Runs inside the
 // 08:00 Cairo hour, or immediately when force is true (?summary=1).
-async function sendMorningSummary(secrets, groups, todayStr, todayLabel, force) {
+async function sendMorningSummary(secrets, alarms, todayStr, todayLabel, force) {
   if (!force && cairoParts(new Date()).hour !== SUMMARY_HOUR_CAIRO) {
     return { sent: 0, failed: 0, skipped: "not-summary-hour" };
   }
-  if (groups.size === 0) {
+  if (alarms.length === 0) {
     return { sent: 0, failed: 0, skipped: "no-alarms-today" };
+  }
+  const contactsMap = await fetchContactsMap(secrets);
+  const officeChatId = findOfficeChatId(contactsMap);
+  if (!officeChatId) {
+    return { sent: 0, failed: 0, skipped: "office-not-found" };
   }
   const { log, updateTime } = await readSummaryLog(secrets);
   const sentMap =
     log && log.date === todayStr && log.sent && typeof log.sent === "object" ? { ...log.sent } : {};
-  const targets = [...groups.keys()].filter((id) => sentMap[id] !== "sent");
-  if (targets.length === 0) {
+  if (sentMap[officeChatId] === "sent") {
     return { sent: 0, failed: 0, skipped: "already-sent" };
   }
-  // Claim the slots first (same lock-before-send pattern as alarms).
-  const claim = { date: todayStr, sent: { ...sentMap } };
-  for (const id of targets) claim.sent[id] = "sent";
+  // Claim the slot first (same lock-before-send pattern as alarms).
+  const claim = { date: todayStr, sent: { ...sentMap, [officeChatId]: "sent" } };
   const claimed = await writeSummaryLog(secrets, claim, log && log.date === todayStr ? updateTime : null);
   if (!claimed) {
     return { sent: 0, failed: 0, skipped: "claim-failed" };
   }
-  let sent = 0;
-  let failed = 0;
-  for (const chatId of targets) {
-    const text = buildSummaryText(groups.get(chatId), todayLabel);
-    const res = await sendToTelegram(secrets, chatId, text, null);
-    if (res.ok) {
-      sent++;
-    } else {
-      failed++;
-      // Mark failed so the next minute inside the window retries it.
-      const fresh = await readSummaryLog(secrets);
-      if (fresh.log && fresh.log.date === todayStr) {
-        const next = { date: todayStr, sent: { ...(fresh.log.sent || {}) } };
-        next.sent[chatId] = "failed";
-        await writeSummaryLog(secrets, next, fresh.updateTime);
-      }
-    }
+  const text = buildSummaryText(alarms, todayLabel, contactsMap);
+  const res = await sendToTelegram(secrets, officeChatId, text, null);
+  if (res.ok) {
+    return { sent: 1, failed: 0, skipped: null };
   }
-  return { sent, failed, skipped: null };
+  // Mark failed so the next minute inside the window retries it.
+  const fresh = await readSummaryLog(secrets);
+  if (fresh.log && fresh.log.date === todayStr) {
+    const next = { date: todayStr, sent: { ...(fresh.log.sent || {}) } };
+    next.sent[officeChatId] = "failed";
+    await writeSummaryLog(secrets, next, fresh.updateTime);
+  }
+  return { sent: 0, failed: 1, skipped: null };
 }
 
 function telegramErrorMessage(errText, chatId) {
@@ -465,10 +499,10 @@ async function handleAlarms(env, opts) {
     let sentCount = 0;
     let failedCount = 0;
 
-    // Morning summary: group today's alarms per recipient before the send
-    // loop mutates them (one-time alarms leave the active collection).
+    // Morning summary: collect today's alarms before the send loop mutates
+    // them (one-time alarms leave the active collection).
     const todayParts = cairoParts(new Date());
-    const summaryGroups = buildSummaryGroups(results, todayParts.date);
+    const todaysAlarms = collectTodaysAlarms(results, todayParts.date);
     const todayLabel = cairoDateLabel(new Date());
 
     for (const item of results) {
@@ -591,7 +625,7 @@ async function handleAlarms(env, opts) {
       }
     }
 
-    const summary = await sendMorningSummary(secrets, summaryGroups, todayParts.date, todayLabel, forceSummary);
+    const summary = await sendMorningSummary(secrets, todaysAlarms, todayParts.date, todayLabel, forceSummary);
 
     return { success: true, sentCount, failedCount, summary, timestamp: new Date().toISOString() };
   } catch (err) {
