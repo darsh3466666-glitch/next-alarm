@@ -5,7 +5,7 @@ import { format, isToday, isTomorrow, addDays, isBefore } from 'date-fns';
 import { ar } from 'date-fns/locale';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
-import { GOOGLE_APPS_SCRIPT_CODE, CLOUDFLARE_WORKER_CODE } from './automationScripts';
+import { CLOUDFLARE_WORKER_CODE } from './automationScripts';
 import {
   fetchAlarms as fetchAlarmsFromCloud,
   fetchContacts as fetchContactsFromCloud,
@@ -121,8 +121,7 @@ export default function App() {
   const [dismissQuotaBanner, setDismissQuotaBanner] = useState(false);
   const [showAutomationModal, setShowAutomationModal] = useState(false);
   const [workerUrlInput, setWorkerUrlInput] = useState(() => getWorkerUrl());
-  const [copiedScript, setCopiedScript] = useState<'gas' | 'cf' | null>(null);
-  const [automationScriptType, setAutomationScriptType] = useState<'gas' | 'cf'>('gas');
+  const [copiedScript, setCopiedScript] = useState<'cf' | null>(null);
   const [isSavingAlarm, setIsSavingAlarm] = useState(false);
   const [savingStatusText, setSavingStatusText] = useState('');
   const [isUpdatingAlarm, setIsUpdatingAlarm] = useState(false);
@@ -3101,124 +3100,6 @@ return (
 
             {/* Modal Body */}
             <div className="p-5 sm:p-6 overflow-y-auto space-y-5 text-xs text-slate-600 dark:text-slate-300">
-              {/* Problem Explanation Box */}
-              <div className="bg-amber-50 border border-amber-200/80 rounded-2xl p-4 dark:bg-amber-950/30 dark:border-amber-900/40">
-                <div className="flex items-start gap-2.5">
-                  <AlertCircle size={18} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
-                    <p className="font-bold text-amber-900 dark:text-amber-200">
-                      لماذا ظهرت علامة الخطأ (Failed) في موقع cron-job.org؟
-                    </p>
-                    <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300">
-                      رابط خادم المعاينة (<code className="font-mono px-1 py-0.5 bg-amber-100 rounded dark:bg-amber-900/50">run.app</code>) محمي بجدار تسجيل دخول جوجل (Google Auth & Cookies). عندما استدعى موقع cron-job.org الرابط، منعه نظام أمان جوجل وحوله لصفحة تسجيل الدخول (302 Redirect). لحل ذلك بشكل جذري وبدون دفع أي تكلفة، إليك الحل الأمثل:
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Solution Selector Tabs */}
-              <div className="flex items-center gap-2 border-b border-slate-200 pb-2 dark:border-slate-700">
-                <button
-                  type="button"
-                  onClick={() => setAutomationScriptType('gas')}
-                  className={`px-3.5 py-2 rounded-xl font-bold text-xs transition-all flex items-center gap-2 ${
-                    automationScriptType === 'gas'
-                      ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-500/20'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-300'
-                  }`}
-                >
-                  <Sparkles size={14} />
-                  <span>الحل الأسهل والمثالي: Google Apps Script (مجاني للأبد)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAutomationScriptType('cf')}
-                  className={`px-3.5 py-2 rounded-xl font-bold text-xs transition-all flex items-center gap-2 ${
-                    automationScriptType === 'cf'
-                      ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-500/20'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-300'
-                  }`}
-                >
-                  <Code size={14} />
-                  <span>الخيار 2: Cloudflare Worker</span>
-                </button>
-              </div>
-
-              {automationScriptType === 'gas' ? (
-                <div className="space-y-4">
-                  <div className="space-y-2.5 bg-slate-50 border border-slate-200 rounded-2xl p-4 dark:bg-slate-800/60 dark:border-slate-700">
-                    <h3 className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                      <CheckCircle2 size={16} className="text-emerald-500" />
-                      3 خطوات بسيطة للتفعيل في أقل من دقيقة:
-                    </h3>
-                    <ol className="list-decimal list-inside space-y-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300 pr-1">
-                      <li>
-                        افتح <a href="https://script.google.com/home/start" target="_blank" rel="noreferrer" className="text-emerald-600 dark:text-emerald-400 font-bold underline inline-flex items-center gap-1">منصة Google Apps Script <ExternalLink size={12} /></a> (بنفس بريد جوجل الخاص بك).
-                      </li>
-                      <li>
-                        اضغط على <strong>"مشروع جديد" (New Project)</strong>، واحذف أي نص موجود والصق الكود الجاهز بالأسفل، ثم اضغط على زر الحفظ (أيقونة القرص 💾).
-                      </li>
-                      <li>
-                        من القائمة الجانبية اليسرى اضغط على أيقونة الساعة ⏰ <strong>"المشغلات" (Triggers)</strong> ثم <strong>"إضافة مشغل" (Add Trigger)</strong>:
-                        <div className="mt-1.5 mr-4 p-2 bg-emerald-50/70 rounded-xl border border-emerald-100 text-[11px] text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300 space-y-0.5">
-                          <p>• اختر الدالة: <code className="font-bold font-mono">checkAndSendAlarms</code></p>
-                          <p>• مصدر الحدث: <strong>مستند إلى الوقت (Time-driven)</strong></p>
-                          <p>• نوع المشغل: <strong>مؤقت بالدقائق (Minutes timer)</strong> ⬅️ <strong>كل دقيقة (Every minute)</strong></p>
-                          <p>• اضغط حفظ وامنح الإذن لحسابك.</p>
-                        </div>
-                      </li>
-                    </ol>
-
-                    <div className="pt-2 border-t border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 dark:text-slate-400">
-                      💡 <strong>إذا كنت تفضل استخدام موقع cron-job.org:</strong> يمكنك الضغط على زر <strong>Deploy (نشر)</strong> أعلى الصفحة ⬅️ <strong>New Deployment</strong> ⬅️ اختر نوع <strong>Web App</strong> واجعل الوصول: <strong>Anyone</strong>. سيعطيك جوجل رابطاً عاماً تضعه في cron-job.org وسينجح فوراً بدون أي حظر!
-                    </div>
-                  </div>
-
-                  {/* Code Box with Copy */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-xs text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                        <Code size={14} className="text-emerald-600" />
-                        الكود البرمجي الجاهز (مع التوكن وقاعدة بياناتك):
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_CODE);
-                            setCopiedScript('gas');
-                            setTimeout(() => setCopiedScript(null), 2500);
-                          }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm shadow-emerald-500/20"
-                        >
-                          {copiedScript === 'gas' ? (
-                            <>
-                              <Check size={14} />
-                              <span>تم النسخ بنجاح!</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy size={14} />
-                              <span>نسخ الكود كاملاً</span>
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => downloadScript(GOOGLE_APPS_SCRIPT_CODE, 'google-apps-script.js')}
-                          className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all border border-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:border-slate-600"
-                        >
-                          <Download size={14} />
-                          <span>تحميل الملف</span>
-                        </button>
-                      </div>
-                    </div>
-                    <pre className="p-3.5 bg-slate-900 text-slate-200 rounded-2xl text-[11px] font-mono overflow-x-auto max-h-56 leading-relaxed border border-slate-800" dir="ltr">
-                      {GOOGLE_APPS_SCRIPT_CODE}
-                    </pre>
-                  </div>
-                </div>
-              ) : (
                 <div className="space-y-4">
                   <div className="space-y-2.5 bg-slate-50 border border-slate-200 rounded-2xl p-4 dark:bg-slate-800/60 dark:border-slate-700">
                     <h3 className="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -3316,20 +3197,10 @@ return (
                     </pre>
                   </div>
                 </div>
-              )}
             </div>
 
             {/* Modal Footer */}
             <div className="p-4 border-t border-slate-100 bg-slate-50 flex items-center justify-between dark:bg-slate-800/80 dark:border-slate-700">
-              <a
-                href="https://script.google.com/home/start"
-                target="_blank"
-                rel="noreferrer"
-                className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm shadow-emerald-500/20"
-              >
-                <ExternalLink size={14} />
-                <span>فتح Google Apps Script للبدء فوراً</span>
-              </a>
               <button
                 type="button"
                 onClick={() => setShowAutomationModal(false)}
