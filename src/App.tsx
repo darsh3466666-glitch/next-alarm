@@ -35,28 +35,6 @@ const REASON_LABELS: Record<AlarmReason, string> = {
   other: 'أخرى',
 };
 
-// Customer names seen in archived alarm messages (names only — no Chat IDs).
-// Used as autocomplete suggestions together with the saved contacts.
-// The field itself stays free text: any name can be typed.
-const ARCHIVED_CUSTOMER_NAMES: string[] = [
-  'عدلي عبد الهادي', 'مفرح', 'حمادة ابو خضرا', 'حماده عبد الخالق',
-  'محمد حمدين الغنام', 'عويس سيف', 'عيد ادريس', 'محمد احمد الوسطى',
-  'محمد خالد', 'عيد احمد عبد الفتاح', 'أيمن منصور', 'هاني مبروك',
-  'محمد الدعيكي', 'عمرو حسن عابد', 'علي حجازي', 'حجاج قصر شانة',
-  'ابراهيم ابو سريع', 'جمال علام', 'جاب الله', 'روبي سيد عبد الواحد',
-  'محمد سيد مصطفى الصعيدي', 'احمد نصر', 'عارف صلاح', 'محمود مسعود',
-  'فرج محمد مسلم (السحابه)', 'بادية فارم', 'خليفة عامر', 'ربيع قرني',
-  'ابراهيم عيد (الخواجات)', 'سيد محمود سيد (السحابه)', 'حسام عبد القادر',
-  'سيد رشيد', 'الحاج شريف الديب', 'جمال مختار', 'الخيرات',
-  'ممدوح عبدالقادر', 'احمد سيد طاميه', 'مصطفى مناشوي', 'معوض صابر',
-  'أحمد سلامة', 'محمد فتحي مرعب', 'محمود سامي', 'محمد خالد قرني',
-  'حماصة محمد', 'محمود محمد دريس', 'علاء عدلي', 'حازم برغوت',
-  'الحاج أيمن محمود يوسف', 'حامد ابراهيم', 'نور حميده', 'محمد ابو فهد',
-  'محمد عدلي الوسطى', 'احمد سلامه (حلوان)', 'رمضان جابر', 'عمرو نصر',
-  'اسامه علي عبدالكريم', 'حسام عدلي عبود', 'محمد حماد قرني',
-  'محيسن ابو حمره', 'د.محمد العسكري', 'شعبان فتحي', 'يوسف شعبان',
-  'حسين عبدالفتاح',
-];
 
 export default function App() {
   const [alarms, setAlarms] = useState<Alarm[]>(() => {
@@ -232,27 +210,10 @@ export default function App() {
   });
   const [manualChatIds, setManualChatIds] = useState('');
 
-  // Customer-linked reminder (optional): which customer, expected amount, reason
-  const [customerName, setCustomerName] = useState('');
-  const [amount, setAmount] = useState('');
-  const [reason, setReason] = useState<AlarmReason>('collection');
   // Snooze menu: id of the alarm whose snooze menu is open (null = none)
   const [snoozeMenuFor, setSnoozeMenuFor] = useState<string | null>(null);
   const [snoozingAlarmId, setSnoozingAlarmId] = useState<string | null>(null);
 
-  // Autocomplete suggestions for the customer field: saved contacts first,
-  // then names seen in archived alarm messages (deduped, max 8).
-  const customerSuggestions = React.useMemo(() => {
-    const query = customerName.trim();
-    const all = [...contacts.map(c => c.name), ...ARCHIVED_CUSTOMER_NAMES];
-    const seen = new Set<string>();
-    return all.filter(name => {
-      if (!name || seen.has(name)) return false;
-      seen.add(name);
-      if (name === query) return false;
-      return query === '' || name.includes(query);
-    }).slice(0, 8);
-  }, [customerName, contacts]);
 
   // Auto-select the contact if there is only one contact in the system and none selected yet
   useEffect(() => {
@@ -654,9 +615,6 @@ export default function App() {
         chatIds: allChatIds,
         repeat,
         attachment,
-        customerName: customerName.trim() || undefined,
-        amount: amount.trim() !== '' ? Number(amount) : undefined,
-        reason,
       });
       // Invalidate any older in-flight fetch so it can never overwrite the newly added alarm
       fetchRequestIdRef.current++;
@@ -673,9 +631,6 @@ export default function App() {
       setTime('');
       setRepeat('none');
       setManualChatIds('');
-      setCustomerName('');
-      setAmount('');
-      setReason('collection');
       setSelectedContacts(contacts.length === 1 ? [contacts[0].id] : []);
       setAttachment(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -695,9 +650,6 @@ export default function App() {
           active: true,
           repeat,
           attachment: attachment || null,
-          customerName: customerName.trim() || undefined,
-          amount: amount.trim() !== '' ? Number(amount) : undefined,
-          reason,
         };
         fetchRequestIdRef.current++;
         setAlarms(prev => {
@@ -1694,58 +1646,6 @@ return (
                   />
                 </div>
 
-                {/* Customer-linked reminder (optional) */}
-                <div>
-                  <label className="block text-sm font-medium text-slate-600 mb-1.5 flex items-center gap-1.5 dark:text-slate-300">
-                    <UserCheck size={16} className="text-slate-400 dark:text-slate-500" />
-                    العميل (اختياري)
-                  </label>
-                  <input
-                    type="text"
-                    value={customerName}
-                    onChange={(e) => setCustomerName(e.target.value)}
-                    placeholder="اسم العميل — اكتب للبحث في جهات الاتصال والعملاء السابقين"
-                    list="customer-suggestions"
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
-                  />
-                  <datalist id="customer-suggestions">
-                    {customerSuggestions.map(name => (
-                      <option key={name} value={name} />
-                    ))}
-                  </datalist>
-                  <div className="grid grid-cols-2 gap-3 mt-3">
-                    <div>
-                      <label className="block text-sm font-medium text-slate-600 mb-1.5 dark:text-slate-300">
-                        المبلغ (جنيه — اختياري)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="any"
-                        inputMode="decimal"
-                        value={amount}
-                        onChange={(e) => setAmount(e.target.value)}
-                        placeholder="مثال: 50000"
-                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-600 mb-1.5 dark:text-slate-300">
-                        السبب
-                      </label>
-                      <select
-                        value={reason}
-                        onChange={e => setReason(e.target.value as AlarmReason)}
-                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#25D366]/20 focus:border-[#25D366] transition-all dark:bg-slate-800/50 dark:border-slate-700"
-                      >
-                        <option value="collection">تحصيل</option>
-                        <option value="call">مكالمة</option>
-                        <option value="appointment">موعد</option>
-                        <option value="other">أخرى</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
 
                 <div>
                   <div className="flex justify-between items-center mb-1.5">
